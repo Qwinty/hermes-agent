@@ -20,7 +20,7 @@ from __future__ import annotations
 import dataclasses
 import os
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 from urllib.parse import quote
 
 _DEFAULT_FIELDS: tuple[str, ...] = ("model", "context_pct", "cwd")
@@ -114,23 +114,33 @@ def format_runtime_footer(*, model: Optional[str], context_tokens: int,
     return _SEP.join(v for field in fields if (render := renderers.get(field)) and (v := render()))
 
 
+def footer_reasoning_effort(config: dict[str, Any] | None) -> str:
+    """The ``reasoning`` field for a resolved reasoning config: unset runs the default level (medium)."""
+    if config is None:
+        return "medium"
+    return "none" if config.get("enabled") is False else str(config.get("effort") or "medium")
+
+
 def build_footer_line(*, user_config: dict[str, Any] | None, platform_key: str | None,
                       model: Optional[str], context_tokens: int, context_length: Optional[int],
-                      reasoning_effort: Optional[str] = None,
+                      reasoning_effort: Optional[str] | Callable[[], str] = None,
                       cwd: Optional[str] = None, turn_seconds: Optional[float] = None,
                       requested_model: Optional[str] = None, served_model: Optional[str] = None) -> str:
     """Entry point for gateway/run.py: footer text, or "" when disabled / no data. Callers append it
     to the final response themselves, preserving a single blank line of separation.
     ``turn_seconds`` is the caller-measured (``time.monotonic()``) run duration; ``None`` skips the
-    ``latency`` field."""
+    ``latency`` field. A callable ``reasoning_effort`` is resolved only when ``reasoning`` is shown."""
     cfg = resolve_footer_config(user_config, platform_key)
     if not cfg.get("enabled"):
         return ""
+    fields = cfg.get("fields") or _DEFAULT_FIELDS
+    if callable(reasoning_effort):
+        reasoning_effort = reasoning_effort() if "reasoning" in fields else None
     return format_runtime_footer(model=model, context_tokens=context_tokens,
                                  reasoning_effort=reasoning_effort,
                                  context_length=context_length, cwd=cwd, turn_seconds=turn_seconds,
                                  requested_model=requested_model, served_model=served_model,
-                                 fields=cfg.get("fields") or _DEFAULT_FIELDS)
+                                 fields=fields)
 
 
 class FooteredReply(str):

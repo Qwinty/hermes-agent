@@ -1149,7 +1149,7 @@ class GatewaySlashCommandsMixin(
     async def _handle_footer_command(self, event: MessageEvent) -> str:
         """Handle /footer command — toggle the runtime-metadata footer."""
         from gateway.run import _load_gateway_config, _resolve_gateway_model
-        from gateway.runtime_footer import format_runtime_footer, resolve_footer_config
+        from gateway.runtime_footer import footer_reasoning_effort, format_runtime_footer, resolve_footer_config
         config_path, platform_key = self._display_config_target(event)
         arg = event.get_command_args().strip().lower()
         try:
@@ -1182,11 +1182,13 @@ class GatewaySlashCommandsMixin(
             # channel_overrides > config.yaml); an unresolvable route still previews the config model.
             try:
                 preview_model, _ = self._resolve_session_agent_runtime(source=event.source, user_config=user_config)
+                preview_effort = footer_reasoning_effort(self._resolve_session_reasoning_config(
+                    source=event.source, model=preview_model or "", user_config=user_config))
             except Exception:  # health: allow BLE001 -- a broken route must not break /footer on
                 logger.debug("Footer preview: session runtime unresolvable", exc_info=True)
-                preview_model = _resolve_gateway_model(user_config)
+                preview_model, preview_effort = _resolve_gateway_model(user_config), None
             preview = format_runtime_footer(
-                model=preview_model or None, context_tokens=0, context_length=None,
+                model=preview_model or None, context_tokens=0, context_length=None, reasoning_effort=preview_effort,
                 fields=effective.get("fields") or ["model", "context_pct", "cwd"])
             if preview:
                 example = t("gateway.footer.example_line", preview=preview)

@@ -283,8 +283,10 @@ class GatewayTurnPersistenceMixin:
         if finite_turn_required() is True or not automatic_notices_allowed(source):
             return ""
         try:
-            from gateway.runtime_footer import build_footer_line as _bfl
+            from gateway.runtime_footer import build_footer_line as _bfl, footer_reasoning_effort
             return _bfl(
+                reasoning_effort=lambda: footer_reasoning_effort(self._resolve_session_reasoning_config(
+                    source=source, model=agent_result.get("model") or "")),
                 user_config=_load_gateway_config(),
                 platform_key=_platform_config_key(source.platform), model=agent_result.get("model"),
                 context_tokens=agent_result.get("last_prompt_tokens", 0) or 0,
