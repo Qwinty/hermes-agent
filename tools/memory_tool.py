@@ -88,6 +88,12 @@ def _gate_or_stage(store: MemoryStore, summary: str, detail: str, payload: dict[
         from approval import write_approval as wa
     except Exception:
         return None
+    # Validate before asking the user or staging; the real mutation checks the live budget again.
+    if wa.write_approval_enabled(wa.MEMORY) and payload["action"] != "remove":
+        operations = payload["operations"] if payload["action"] == "batch" else [payload]
+        validation = store.resolve_batch_entries(payload["target"], operations)
+        if not validation["success"]:
+            return json.dumps(validation, ensure_ascii=False)
     decision = wa.evaluate_gate(wa.MEMORY, inline_summary=summary, inline_detail=detail)
     if decision.allow:
         return None

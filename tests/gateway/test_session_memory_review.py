@@ -18,7 +18,7 @@ from tests.gateway.fixtures.local_recovery_probe import Model, child_env, daemon
 _WRITES = {verb: 'control' for verb in ('approve', 'apply', 'reject', 'deny', 'drop', 'approval', 'mode')}
 # Every review subcommand the classic CLI serves, by the reach it needs on a local session: a
 # listing is a read; an approve/reject or the approval switch is a control.
-_REVIEW_VERBS = {'memory': {'pending': 'read', **_WRITES}, 'skills': {'pending': 'read', 'diff': 'read', **_WRITES}}
+_REVIEW_VERBS = {'pending': 'read', 'diff': 'read', **_WRITES}
 
 
 @pytest.mark.parametrize('subsystem', ['memory', 'skills'])
@@ -26,7 +26,7 @@ def test_each_review_subcommand_the_cli_serves_keeps_its_reach_on_a_local_sessio
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     from gateway.session_commands import command_verdict
     from hermes_cli.write_approval_commands import handle_pending_subcommand
-    for verb, reach in _REVIEW_VERBS[subsystem].items():
+    for verb, reach in _REVIEW_VERBS.items():
         # The CLI answers it (an empty queue, an unknown id, an invalid switch value): it is a review verb.
         assert handle_pending_subcommand(subsystem, [verb, 'x']) is not None, verb
         for arg in (verb, f'{verb} x', f'{verb.upper()} x'):
@@ -34,12 +34,10 @@ def test_each_review_subcommand_the_cli_serves_keeps_its_reach_on_a_local_sessio
     assert command_verdict(subsystem, '') == 'read'
 
 
-def test_memory_has_no_diff_like_the_cli(tmp_path, monkeypatch):
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+@pytest.mark.parametrize('subsystem', ['memory', 'skills'])
+def test_local_session_refuses_telegram_session_approval(subsystem):
     from gateway.session_commands import command_verdict
-    from hermes_cli.write_approval_commands import handle_pending_subcommand
-    assert handle_pending_subcommand('memory', ['diff', 'x']) is None
-    assert command_verdict('memory', 'diff x') == 'refused'
+    assert command_verdict(subsystem, 'approve-session a1b2c3d4') == 'refused'
 
 
 @pytest.mark.parametrize(('arg', 'reach'), [
@@ -95,7 +93,7 @@ def test_local_session_reviews_staged_memory_writes(tmp_path):
     home.mkdir(mode=0o700)
     user.mkdir()
     work.mkdir()
-    _stage(home, 'keepme01', 'MEMORY_REVIEW_APPROVED')
+    _stage(home, 'a1b2c3d4', 'MEMORY_REVIEW_APPROVED')
     _stage(home, 'dropme02', 'MEMORY_REVIEW_REJECTED')
     _stage(home, 'dropme03', 'MEMORY_REVIEW_REJECTED_ALL')
     peer = ThreadingHTTPServer(('127.0.0.1', 0), Model)
@@ -112,7 +110,7 @@ def test_local_session_reviews_staged_memory_writes(tmp_path):
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
     out, config = {}, {}
-    commands = ('memory approve keepme01', 'memory reject dropme02', 'memory approval on',
+    commands = ('memory diff a1b2c3d4', 'memory approve a1b2c3d4', 'memory reject dropme02', 'memory approval on',
                 'memory mode off', 'memory apply nope', 'memory deny nope', 'memory drop all')
 
     async def probe(desc):
@@ -134,7 +132,9 @@ def test_local_session_reviews_staged_memory_writes(tmp_path):
         peer.server_close()
         thread.join(timeout=5)
     assert all(reply != 'unsupported_command' for reply in out.values()), out
-    assert 'Approved 1 memory write' in out['memory approve keepme01'], out
+    assert 'Before: (none)' in out['memory diff a1b2c3d4'], out
+    assert 'After: MEMORY_REVIEW_APPROVED' in out['memory diff a1b2c3d4'], out
+    assert 'Approved 1 memory write' in out['memory approve a1b2c3d4'], out
     assert any('MEMORY_REVIEW_APPROVED' in path.read_text() for path in home.rglob('MEMORY.md')), out
     assert "Rejected pending memory write 'dropme02'" in out['memory reject dropme02'], out
     assert 'write_approval: true' in config['memory approval on'], config

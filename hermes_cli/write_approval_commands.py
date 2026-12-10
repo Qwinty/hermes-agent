@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import json
-from typing import List, Optional
+from typing import Optional
 
 from approval import write_approval as wa
+from approval.write_approval_memory import memory_pending_diff
 
 
 def _fmt_state(subsystem: str) -> str:
@@ -14,26 +15,30 @@ def _fmt_state(subsystem: str) -> str:
     return f"{subsystem}.write_approval = {'on' if on else 'off'}"
 
 
-def _fmt_pending_list(subsystem: str) -> str:
+def _fmt_pending_list(subsystem: str, memory_store=None) -> str:
     records = wa.list_pending(subsystem)
     if not records:
         return f"No pending {subsystem} writes."
     lines = [f"Pending {subsystem} writes ({len(records)}):"]
+    if subsystem == wa.MEMORY and memory_store is None:
+        from tools.memory_tool import load_on_disk_store
+        memory_store = load_on_disk_store()
     for r in records:
         origin = r.get("origin", "foreground")
         tag = " [auto]" if origin == "background_review" else ""
         lines.append(f"  {r['id']}{tag}  {r.get('summary', '')}")
         if subsystem == wa.MEMORY:
-            lines.extend(f"      {line}" for line in _matched_entries(r["payload"]))
+            lines.extend(f"      {line}" for line in memory_pending_diff(r, memory_store).splitlines())
     lines.append("")
     lines.append(f"Apply: /{subsystem} approve <id>   Reject: /{subsystem} reject <id>")
-    if subsystem == wa.SKILLS:
-        lines.append("Review full diff: /skills diff <id>")
+    lines.append(f"Review full diff: /{subsystem} diff <id>")
     return "\n".join(lines)
 
 
 def handle_pending_subcommand(
-    subsystem: str, args: list[str], *, memory_store=None, set_mode_fn=None) -> Optional[str]:
+    subsystem: str, args: list[str], *, memory_store=None, set_mode_fn=None,
+    scope: wa.WriteScope | None = None,
+) -> Optional[str]:
     """Dispatch a /memory or /skills write-approval subcommand.
 
     ``memory_store`` applies approved memory writes (CLI passes its live store; gateway a freshly
@@ -42,16 +47,17 @@ def handle_pending_subcommand(
     other handling (e.g. /skills search).
     """
     if not args:
-        return f"{_fmt_state(subsystem)}\n\n" + _fmt_pending_list(subsystem)
+        return f"{_fmt_state(subsystem)}\n\n" + _fmt_pending_list(subsystem, memory_store)
     sub, rest = args[0].lower(), args[1:]
     if sub == "pending":
-        return _fmt_pending_list(subsystem)
-    if sub in {"approve", "apply"}:
-        return _approve(subsystem, rest, memory_store)
+        return _fmt_pending_list(subsystem, memory_store)
+    if sub in {"approve", "apply", "approve-session"}:
+        return _approve(subsystem, rest, memory_store,
+                        scope=scope, for_session=sub == "approve-session")
     if sub in {"reject", "deny", "drop"}:
         return _reject(subsystem, rest)
-    if sub == "diff" and subsystem == wa.SKILLS:
-        return _diff(rest)
+    if sub == "diff":
+        return _diff(subsystem, rest, memory_store)
     if sub in {"approval", "mode"}:  # 'mode' kept as a back-compat alias
         return _set_approval(subsystem, rest, set_mode_fn)
     return None  # not ours — caller handles
@@ -61,7 +67,10 @@ def _usage(subsystem: str) -> str:
     return f"Usage: /{subsystem} approve|reject <id>  (or 'all')"
 
 
-def _approve(subsystem: str, rest: list[str], memory_store) -> str:
+def _approve(subsystem: str, rest: list[str], memory_store, *,
+             scope: wa.WriteScope | None, for_session: bool) -> str:
+    if for_session and (len(rest) != 1 or not wa.valid_pending_id(rest[0])):
+        return f"Usage: /{subsystem} approve-session <id>"
     if not rest:
         return _usage(subsystem)
     target = rest[0]
@@ -74,6 +83,8 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
         rec = wa.get_pending(subsystem, target)
         if not rec:
             return f"No pending {subsystem} write with id '{target}'."
+        if for_session and (scope is None or not scope.matches(rec)):
+            return "Session approval requires a pending write from this profile, chat, topic, and session."
         targets = [rec]
 
     applied, failed, overwritten, patched, removed = 0, [], [], [], []
@@ -82,6 +93,8 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
         if ok:
             wa.discard_pending(subsystem, rec["id"])
             applied += 1
+            if for_session and scope is not None:
+                wa.allow_for_session(scope, subsystem)
             overwritten.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "replaced"))
             patched.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "patched"))
             removed.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "removed"))
@@ -89,6 +102,8 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
             failed.append(f"{rec['id']}: {msg}")
 
     out = [f"Approved {applied} {subsystem} write(s)."]
+    if for_session and applied:
+        out.append(f"Allowed subsequent {subsystem} writes for this session.")
     if overwritten:
         # A memory 'replace' overwrites the WHOLE matched entry (#117952); the approver
         # is the last person who can notice a clause went missing, so show what was lost.
@@ -114,15 +129,6 @@ def _changed_entries(result: dict, kind: str) -> list[str]:
         single = result.get("patched_entry_before")
     batch = result.get(f"{kind}_entries") or {}
     return ([single] if single else []) + [batch[k] for k in sorted(batch, key=int)]
-
-
-def _matched_entries(payload) -> list[str]:
-    """The full entry each staged memory replace/remove is pinned to: the summary shows only
-    the old_text search string, and approval applies to this entry, not to that search."""
-    from tools.memory_tool import destructive_ops
-    return [f"{op['action']}s entry: {op['matched_entry']}" if op.get("matched_entry")
-            else f"{op['action']}: unpinned legacy target \u2014 reject and recreate before approving"
-            for op in destructive_ops(payload)]
 
 
 def _apply_one(subsystem: str, rec, memory_store):
@@ -154,13 +160,22 @@ def _reject(subsystem: str, rest: list[str]) -> str:
     return f"No pending {subsystem} write with id '{target}'."
 
 
-def _diff(rest: list[str]) -> str:
+def pending_record_diff(subsystem: str, record: dict, memory_store=None) -> str:
+    if subsystem == wa.MEMORY:
+        return memory_pending_diff(record, memory_store)
+    return wa.skill_pending_diff(record)
+
+
+def _diff(subsystem: str, rest: list[str], memory_store) -> str:
     if not rest:
-        return "Usage: /skills diff <id>"
-    rec = wa.get_pending(wa.SKILLS, rest[0])
-    if not rec:
-        return f"No pending skill write with id '{rest[0]}'."
-    return f"# Pending skill write {rec['id']}: {rec.get('summary', '')}\n\n" + wa.skill_pending_diff(rec)
+        return f"Usage: /{subsystem} diff <id>"
+    target = rest[0].lower()
+    record = wa.get_pending(subsystem, target) if wa.valid_pending_id(target) else None
+    label = "skill" if subsystem == wa.SKILLS else subsystem
+    if not record:
+        return f"No pending {label} write with id '{rest[0]}'."
+    return (f"# Pending {label} write {record['id']}: {record.get('summary', '')}\n\n"
+            + pending_record_diff(subsystem, record, memory_store))
 
 
 _APPROVAL_VALUES = {

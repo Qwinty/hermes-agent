@@ -7,9 +7,10 @@ origin (**foreground** turn or **background_review** fork). The gate is enforced
 by the subsystem tools that own these writes (``memory``, ``skill_manage``);
 the generic file tools (``write_file``/``patch``) do not consult it (#60440
 tracks closing that gap). ``false`` (default) writes freely; ``true`` never
-commits directly: it prompts inline (memory, interactive CLI only) or **stages**
-the write under
-``<HERMES_HOME>/pending/{memory,skills}/<id>.json`` for out-of-band review.
+commits directly without approval: it prompts inline (memory, interactive CLI only)
+or **stages** the write under
+``<HERMES_HOME>/pending/{memory,skills}/<id>.json`` for out-of-band review. An explicit
+session grant lets subsequent foreground writes of that subsystem proceed.
 """
 
 from __future__ import annotations
@@ -21,12 +22,15 @@ import os
 import re
 import time
 import uuid
-from contextlib import suppress
-from dataclasses import dataclass
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, Optional
 
+from gateway.session_context import bound_session_env
 from hermes_constants import get_hermes_home
+from tools import skill_manager_tool
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -63,6 +67,61 @@ def _normalize_enabled(value: Any) -> bool:
     return isinstance(value, str) and value.strip().lower() in _TRUTHY_STRINGS
 
 
+# --- Turn-scoped delivery and authorization ---
+
+_PENDING_ID = re.compile(r"[0-9a-f]{8}")
+
+
+def valid_pending_id(pending_id: str) -> bool:
+    return _PENDING_ID.fullmatch(pending_id) is not None
+
+
+@dataclass(frozen=True)
+class WriteScope:
+    platform: str
+    profile: str
+    chat_id: str
+    thread_id: str
+    session_key: str
+    session_id: str
+
+    def matches(self, record: dict[str, Any]) -> bool:
+        return record.get("scope") == asdict(self)
+
+
+_StagedWriteSink = Callable[[dict[str, Any]], None]
+_capture: ContextVar[tuple[WriteScope, _StagedWriteSink] | None] = ContextVar(
+    "staged_write_capture", default=None)
+_session_grants: set[tuple[Path, WriteScope, str]] = set()
+
+
+@contextmanager
+def capture_staged_writes(
+    scope: WriteScope, callback: _StagedWriteSink,
+) -> Iterator[None]:
+    """Collect successful staging operations and bind the scope used by the write gate."""
+    token = _capture.set((scope, callback))
+    try:
+        yield
+    finally:
+        _capture.reset(token)
+
+
+def allow_for_session(scope: WriteScope, subsystem: str) -> None:
+    """Grant writes in the active profile and exact conversation for this process."""
+    _session_grants.add((get_hermes_home(), scope, subsystem))
+
+
+def _allowed_for_session(subsystem: str) -> bool:
+    capture = _capture.get()
+    if capture is None or current_origin() != "foreground":
+        return False
+    scope = capture[0]
+    session_id = bound_session_env("HERMES_SESSION_ID") or scope.session_id
+    return (session_id == scope.session_id
+            and (get_hermes_home(), scope, subsystem) in _session_grants)
+
+
 # --- Pending store (file-backed) ---
 
 def _pending_path(subsystem: str, pending_id: str) -> Path:
@@ -85,10 +144,19 @@ def stage_write(subsystem: str, payload: dict[str, Any], *, summary: str, origin
         "summary": (summary or "").strip(), "origin": origin or "foreground",
         "created_at": time.time(), "payload": payload,
     }
+    capture = _capture.get()
+    if capture is not None:
+        record["scope"] = asdict(capture[0])
     try:
         atomic_json_write(_pending_path(subsystem, pid), record)
     except Exception as e:  # pragma: no cover - disk failure path
         logger.error("Failed to stage pending %s write: %s", subsystem, e, exc_info=True)
+    else:
+        if capture is not None:
+            try:
+                capture[1](record)
+            except Exception:
+                logger.warning("Failed to queue a staged-write card", exc_info=True)
     return record
 
 
@@ -202,14 +270,13 @@ def _staged(subsystem: str) -> GateDecision:
 
 
 def evaluate_gate(subsystem: str, *, inline_summary: str = "", inline_detail: str = "") -> GateDecision:
-    """Decide what to do with a pending write: gate off → allow; gate on + skills (any origin) or
-    background → stage; gate on + memory + foreground → inline prompt when an interactive channel
-    exists, else stage. The gate only ever delays a write, never silently refuses it; ``blocked``
-    is produced only when the user actively denies the inline prompt."""
-    if not write_approval_enabled(subsystem):
+    """Allow writes with the gate off or a session grant. Stage gated skill, Telegram, and
+    background writes. Other interactive memory writes can ask inline, with the user's
+    explicit denial producing ``blocked``."""
+    if not write_approval_enabled(subsystem) or _allowed_for_session(subsystem):
         return GateDecision(allow=True)
     # Skills are too big to review inline; a background write runs in a daemon thread with no user.
-    if subsystem == SKILLS or current_origin() == "background_review":
+    if subsystem == SKILLS or _capture.get() is not None or current_origin() == "background_review":
         return _staged(subsystem)
     granted = _prompt_inline_memory_approval(inline_summary, inline_detail)
     if granted is None:
@@ -298,10 +365,10 @@ def _staged_base(name: str, target_label: str, staged: Optional[dict[str, dict[s
     skill_dir = _find_skill_path(name)
     if not skill_dir:
         return ""
-    with suppress(Exception):
-        p = skill_dir / target_label
-        if p.exists():
-            return p.read_text(encoding="utf-8-sig")
+    path, error = skill_manager_tool._resolve_supporting_file(skill_dir, target_label)
+    if error is None:
+        with suppress(OSError, UnicodeError):
+            return path.read_text(encoding="utf-8-sig")
     return ""
 
 
@@ -326,6 +393,8 @@ def skill_pending_diff(
 
     # patch/write_file target a file inside the skill; edit always targets SKILL.md.
     target_label = "SKILL.md" if action == "edit" else (payload.get("file_path") or "SKILL.md")
+    if path_error := skill_manager_tool._validate_file_path(target_label):
+        return f"(write would fail: {path_error})"
     current = _staged_base(name, target_label, staged)
 
     if action == "patch":
