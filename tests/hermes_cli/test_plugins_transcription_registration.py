@@ -108,7 +108,10 @@ class TestRegisterTranscriptionProvider:
 
         assert mgr._plugins["bad-stt-plugin"].enabled is True
         assert transcription_registry.get_provider("not a provider") is None
-        assert transcription_registry.list_providers() == []
+        assert any(
+            "bad-stt-plugin" in message and "does not inherit from TranscriptionProvider" in message
+            for message in caplog.messages
+        )
 
         transcription_registry._reset_for_tests()
 
