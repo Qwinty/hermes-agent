@@ -13,6 +13,7 @@ from hermes_cli import runtime_provider as rp
 from hermes_cli.cli_agent_setup_mixin import CLIAgentSetupMixin
 from hermes_cli.config import get_compatible_custom_providers
 from hermes_cli.model_switch import switch_model
+from hermes_cli.runtime_provider_custom import named_custom_auxiliary_transport
 
 
 CPA_URL = "http://127.0.0.1:8317/v1"
@@ -176,3 +177,36 @@ def test_named_responses_route_can_return_the_raw_client(cpa_config):
     assert model == "gpt-6.2-sol"
     assert isinstance(client, OpenAI)
     assert callable(client.responses.stream)
+
+
+@pytest.mark.parametrize("raw_codex", [False, True])
+def test_named_auxiliary_transport_respects_raw_codex(raw_codex):
+    mode, endpoint, adapt_client = named_custom_auxiliary_transport(
+        {"base_url": CPA_URL, "models": {"gpt-6.2-sol": {"transport": "codex_responses"}}},
+        "cliproxyapi", "gpt-6.2-sol", CPA_URL, requested_mode=None, actual=False, raw_codex=raw_codex,
+    )
+
+    assert (mode, endpoint, adapt_client) == ("codex_responses", CPA_URL, not raw_codex)
+
+
+def test_named_auxiliary_transport_forces_actual_chat():
+    endpoint = "https://api.actual.inc"
+    mode, base_url, adapt_client = named_custom_auxiliary_transport(
+        {"base_url": endpoint, "models": {"claude-opus-5-5": {"transport": "anthropic_messages"}}},
+        "actual", "claude-opus-5-5", endpoint, requested_mode="codex_responses", actual=True, raw_codex=False,
+    )
+
+    assert (mode, base_url, adapt_client) == ("chat_completions", endpoint + "/v1", False)
+
+
+@pytest.mark.parametrize(("models", "expected"), [
+    ({}, ("anthropic_messages", "https://opencode.ai/zen", True)),
+    ({"claude-opus-5-5": {"transport": "openai_chat"}}, ("chat_completions", "https://opencode.ai/zen/v1", False)),
+])
+def test_named_auxiliary_transport_uses_opencode_only_without_a_model_wire(models, expected):
+    endpoint = "https://opencode.ai/zen/v1"
+
+    assert named_custom_auxiliary_transport(
+        {"base_url": endpoint, "models": models}, "opencode-zen-bridge", "claude-opus-5-5", endpoint,
+        requested_mode=None, actual=False, raw_codex=False,
+    ) == expected

@@ -243,6 +243,28 @@ def configured_custom_model_api_mode(provider: str, model: str, base_url: str) -
     return named_custom_model_api_mode(entry, model, base_url) if entry else None
 
 
+def named_custom_auxiliary_transport(
+    entry: dict[str, Any], provider: str, model: str, base_url: str, *,
+    requested_mode: Optional[str], actual: bool, raw_codex: bool,
+) -> tuple[Optional[str], str, bool]:
+    """Resolve the auxiliary wire, endpoint, and whether to adapt the OpenAI client."""
+    model_mode = named_custom_model_api_mode(entry, model, base_url)
+    api_mode = requested_mode or model_mode or entry.get("api_mode")
+    if actual:
+        from hermes_cli.auth import normalize_actual_base_url
+
+        api_mode, base_url = "chat_completions", normalize_actual_base_url(base_url)
+    if not model_mode:
+        # OpenCode re-derives a saved wire from the model unless this entry owns the selection.
+        from agent.opencode_affinity import opencode_transport
+
+        derived_mode, derived_url = opencode_transport(provider, model, base_url)
+        if derived_mode:
+            api_mode, base_url = derived_mode, derived_url
+    wrap_client = not raw_codex if api_mode == "codex_responses" else not model_mode
+    return api_mode, base_url, wrap_client
+
+
 def _lift_extra_headers(entry: dict[str, Any], result: dict[str, Any]) -> None:
     """Copy a validated ``extra_headers`` dict. SECURITY: values carry credentials — never log."""
     extra_headers = _rp().normalize_extra_headers(entry.get("extra_headers"))

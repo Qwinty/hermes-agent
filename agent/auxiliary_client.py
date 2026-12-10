@@ -4316,9 +4316,9 @@ def _main_route_target(runtime: dict[str, Any], task: Optional[str]) -> tuple[st
         from hermes_cli.runtime_provider_custom import configured_custom_model_api_mode
 
         # A fast auxiliary model can share the main endpoint while using a different wire.
-        route_provider = runtime.get("requested_provider") or main_provider
-        mode = configured_custom_model_api_mode(route_provider, main_model, runtime_base_url)
-        runtime_api_mode = mode or runtime_api_mode
+        runtime_api_mode = configured_custom_model_api_mode(
+            runtime.get("requested_provider") or main_provider, main_model, runtime_base_url,
+        ) or runtime_api_mode
     # MoA virtual provider: the preset name is not a wire model; run aux on the aggregator and drop
     # the facade's "moa://local" base_url / placeholder key so it uses its own credentials.
     if main_provider == "moa":
@@ -4905,7 +4905,7 @@ def _named_custom_openai_wire_client(custom_base: str, custom_key: Any, extra_he
 def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResult]:
     """Named custom provider (config.yaml providers dict / custom_providers list); None if no entry matches."""
     from hermes_cli.runtime_provider import _get_named_custom_provider
-    from hermes_cli.runtime_provider_custom import named_custom_model_api_mode
+    from hermes_cli.runtime_provider_custom import named_custom_auxiliary_transport
 
     provider = req.provider
     # If the raw name is an alias (``kimi`` → ``kimi-coding``) and a custom_providers entry exists
@@ -4941,19 +4941,9 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
         or "gpt-4o-mini",
         provider,
     )
-    model_mode = named_custom_model_api_mode(custom_entry, final_model, custom_base)
-    entry_api_mode = req.api_mode or model_mode or custom_entry.get("api_mode")
-    if _is_actual_auxiliary_route(req, custom_base):
-        from hermes_cli.auth import normalize_actual_base_url
-
-        custom_base = normalize_actual_base_url(custom_base)
-        entry_api_mode = "chat_completions"
-    # An OpenCode-family entry (``opencode-go-bridge``, #85589) persisted the api_mode of whichever
-    # model was selected at save time; the relay picks the wire per model (#98799).
-    from agent.opencode_affinity import opencode_transport
-    _oc_mode, _oc_base = opencode_transport(provider, final_model, custom_base)
-    if _oc_mode and not model_mode:
-        entry_api_mode, custom_base = _oc_mode, _oc_base
+    entry_api_mode, custom_base, wrap_client = named_custom_auxiliary_transport(
+        custom_entry, provider, final_model, custom_base, requested_mode=req.api_mode,
+        actual=_is_actual_auxiliary_route(req, custom_base), raw_codex=req.raw_codex)
     logger.debug("resolve_provider_client: named custom provider %r (%s, api_mode=%s)",
                  provider, final_model, entry_api_mode or "chat_completions")
     # anthropic_messages: route via AnthropicAuxiliaryClient (mirrors _try_custom_endpoint);
@@ -4976,11 +4966,11 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
             req, AnthropicAuxiliaryClient(real_client, final_model, custom_key, custom_base,
                                           is_oauth=anthropic_route_is_oauth(custom_base, custom_key)), final_model)
     client = _named_custom_openai_wire_client(custom_base, custom_key, entry_headers)
-    if entry_api_mode == "codex_responses":
-        if not req.raw_codex:
+    if wrap_client:
+        if entry_api_mode == "codex_responses":
             client = CodexAuxiliaryClient(client, final_model)
-    elif not model_mode:
-        client = _wrap_transport(req, client, final_model, custom_base, custom_key)
+        else:
+            client = _wrap_transport(req, client, final_model, custom_base, custom_key)
     return _route_client(req, client, final_model)
 
 
