@@ -810,7 +810,7 @@ def _dispatch_admitted(
     origin_session_id: str, interrupt_fn: Optional[Callable[[], None]], max_async_children: int,
     progress_fn: Optional[Callable[[], tuple]], capacity_error: str, slot_key: Optional[str] = None,
     task_indexes: Optional[list[int]] = None,
-    task_transcripts: Optional[dict[str, str]] = None,
+    task_transcripts: Optional[dict[str, str]] = None, children_routes: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Shared dispatch core for single (``goals is None``) and batch units. Capacity check +
     record insert happen under ONE lock hold so concurrent dispatches can't both pass the check
@@ -841,6 +841,7 @@ def _dispatch_admitted(
         "_context": contextvars.copy_context(),
         # Stale-monitor bookkeeping (see _stale_monitor_loop).
         "_progress_token": None, "_progress_ts": dispatched_at, "_interrupted_at": None,
+        "_children_routes": list(children_routes or ()),  # display-only: joined onto children_activity
         "_home": hermes_home_key(get_hermes_home())}  # the profile that dispatched it (``active_count(home=...)``)
     with _records_lock:
         if any((field, record[field]) in _refused_by for field in _FENCED_FIELDS):
@@ -945,7 +946,7 @@ def dispatch_async_delegation_batch(
     max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN, delegation_id: Optional[str] = None,
     progress_fn: Optional[Callable[[], tuple]] = None, slot_key: Optional[str] = None,
     task_indexes: Optional[list[int]] = None,
-    task_transcripts: Optional[dict[str, str]] = None,
+    task_transcripts: Optional[dict[str, str]] = None, children_routes: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Dispatch a fan-out unit (a whole batch, or one ``group`` of a delegate_task call) as ONE
     background unit: ``runner`` runs its tasks and returns the combined ``{"results": [...],
@@ -963,7 +964,7 @@ def dispatch_async_delegation_batch(
         parent_session_id=parent_session_id, runner=runner,
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
         interrupt_fn=interrupt_fn, max_async_children=max_async_children, progress_fn=progress_fn, slot_key=slot_key,
-        task_indexes=task_indexes, task_transcripts=task_transcripts,
+        task_indexes=task_indexes, task_transcripts=task_transcripts, children_routes=children_routes,
         capacity_error=(
             f"Async delegation capacity reached ({max_async_children} running). Wait for one to finish "
             "(its result will re-enter the chat), or raise delegation.max_concurrent_children in "
@@ -1289,6 +1290,7 @@ def list_async_delegations() -> list[dict[str, Any]]:
     now = time.time()
     samplers: dict[str, Callable] = {}
     with _records_lock:
+        routes = {r["delegation_id"]: r.get("_children_routes") or () for r in _records.values()}
         items = []
         for r in _records.values():
             item = {k: v for k, v in r.items() if k not in {"interrupt_fn", "progress_fn"} and not k.startswith("_")}
@@ -1317,6 +1319,9 @@ def list_async_delegations() -> list[dict[str, Any]]:
             continue
         activity = _children_activity_from_token(token, now)
         if activity is not None:
+            for entry, route in zip(activity, routes.get(item.get("delegation_id"), ())):
+                if entry is not None:
+                    entry.update(route)
             item["children_activity"] = activity
         item["in_tool"] = bool(in_tool)
     return items

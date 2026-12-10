@@ -3274,6 +3274,8 @@ class TelegramAdapter(TelegramGuestMixin, TelegramWriteApprovalMixin, TelegramCo
                             retried_thread_not_found = True
                             logger.warning("[%s] Thread %s not found, retrying once with same thread_id", self.name, effective_thread_id)
                             continue
+                        if metadata and metadata.get("telegram_strict_thread"):  # a live card never leaks to the chat root
+                            return SendResult(success=False, error=str(send_err), retryable=False)
                         if private_dm_topic_send or private_chat(chat_id):  # telegram_dm_topic_send.py: root, no dead anchor
                             self._prune_stale_dm_topic_binding(chat_id, effective_thread_id or thread_id, metadata=metadata)
                             thread_kwargs, reply_to_id, used_thread_fallback, effective_thread_id = {}, None, True, None

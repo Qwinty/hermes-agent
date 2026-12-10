@@ -13,9 +13,11 @@ from typing import Any
 
 from agent.account_usage import fetch_account_usage, render_account_usage_lines
 from agent.i18n import t
+from agent.subagents.progress import reasoning_effort_label
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
 from gateway.session_transcript import TranscriptReadError
+from gateway.subagent_status_view import agents_delegation_lines, agents_model_badge
 from hermes_cli.status_report import build_status_fields
 
 # Log-record parity with gateway/run.py and the origin module.
@@ -220,31 +222,6 @@ def _context_compressor_lines(agent, ctx, used: int) -> list[str]:
         t("gateway.context.total_billed", total=_fmt(_n(agent, "session_total_tokens"))),
         t("gateway.context.throughput_note"),
     ]
-    return lines
-
-
-def _agents_delegation_lines(d: dict) -> list[str]:
-    """/agents rows for one background delegation. Live per-child activity comes from the
-    registry's progress sampler: api calls, current tool, seconds since last activity."""
-    goal = _clip(" ".join(str(d.get("goal") or "").split()), 70)
-    status = d.get("status", "?")
-    row = f"- `{d.get('delegation_id', '?')}` · {status}"
-    quiet = d.get("stalled_after_quiet_seconds")
-    if status == "stalling" and quiet is not None:
-        row += t("gateway.agents.no_progress", seconds=f"{quiet:.0f}")
-    elif status != "stalling" and d.get("seconds_since_progress", 0) >= 60:
-        row += t("gateway.agents.quiet_for", seconds=f"{d['seconds_since_progress']:.0f}")
-    if goal:
-        row += f" · {goal}"
-    lines = [row]
-    for i, child in enumerate(d.get("children_activity") or []):
-        if not isinstance(child, dict):
-            continue
-        tool = child.get("current_tool")
-        doing = f"`{tool}`" if tool else t("gateway.agents.between_turns")
-        part = t("gateway.agents.child_row", index=i + 1, calls=child.get("api_calls", "?"), doing=doing)
-        idle = child.get("seconds_since_activity")
-        lines.append(part + (t("gateway.agents.active_ago", seconds=f"{idle:.0f}") if idle is not None else ""))
     return lines
 
 
@@ -573,6 +550,7 @@ class GatewayStatusCommandsMixin:
                 "state": t("gateway.agents.state_starting") if pending else t("gateway.agents.state_running"),
                 "session_id": "" if pending else str(getattr(agent, "session_id", "") or ""),
                 "model": "" if pending else str(getattr(agent, "model", "") or ""),
+                "reasoning_effort": None if pending else reasoning_effort_label(getattr(agent, "reasoning_config", None)),
             })
         agent_rows.sort(key=lambda row: row["elapsed"], reverse=True)
         procs = _quiet_sync(process_registry.list_sessions, [])
@@ -591,7 +569,7 @@ class GatewayStatusCommandsMixin:
             idx, row = idx_row
             current = t("gateway.agents.this_chat") if row["session_key"] == current_session_key else ""
             sid = f" · `{row['session_id']}`" if row["session_id"] else ""
-            model = f" · `{row['model']}`" if row["model"] else ""
+            model = agents_model_badge(row["model"], row.get("reasoning_effort"))
             return [f"{idx}. `{row['session_key']}` · {row['state']} · "
                     f"{format_uptime_short(row['elapsed'])}{sid}{model}{current}"]
 
@@ -607,7 +585,7 @@ class GatewayStatusCommandsMixin:
         lines += ["", t("gateway.agents.async_jobs", count=len(background_tasks))]
         if delegations:
             lines += ["", t("gateway.agents.background_delegations", count=len(delegations))]
-            lines += _capped_rows(delegations, _agents_delegation_lines)
+            lines += _capped_rows(delegations, agents_delegation_lines)
         if not (agent_rows or running_processes or background_tasks or delegations):
             lines += ["", t("gateway.agents.none")]
         return "\n".join(lines)

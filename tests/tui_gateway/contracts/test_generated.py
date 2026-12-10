@@ -75,6 +75,8 @@ def emitted_event_names() -> set[str]:
     for src in (REPO / current_path("agent/subagents")).glob("*.py"):
         names.update(_SUBAGENT_RELAY.findall(_read(src)))
     names.discard("subagent.text")  # mirrored into the watch window as message.delta, never emitted
+    # Telegram card bookkeeping: tui_gateway/tool_progress drops every subagent.card_* event.
+    names.difference_update({"subagent.card_metadata", "subagent.card_terminal"})
     tools_dir = REPO / current_path("tools")
     for src in [*tools_dir.glob("*.py"), *tools_dir.glob("*/tool.py")]:
         names.update(_DESKTOP_UI_EMIT.findall(_read(src)))

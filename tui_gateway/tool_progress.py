@@ -528,6 +528,8 @@ def _on_tool_progress(
         return
     # Subagent lifecycle is application state (Desktop status stack, TUI spawn tree), not
     # tool-progress chrome: it must survive display.tool_progress=off like todo.updated does.
+    if event_type.startswith("subagent.card_"):
+        return  # Telegram card bookkeeping (gateway/subagent_cards.py), not a lifecycle frame
     if event_type.startswith("subagent."):
         return _progress_subagent(sid, name, preview, _kwargs, event_type)
     # No blanket tool_progress gate here: reasoning.available and moa.* are reasoning

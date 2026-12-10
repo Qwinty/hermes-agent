@@ -19,7 +19,8 @@ from agent.subagents.background import _new_delegation_id, record_unit_child
 from agent.subagents.child_run import _attach_child, _close_child, _detach_child, _fabricated_entry, _signal_child_stop
 from agent.subagents.config import _get_max_async_children
 from agent.subagents.progress import (
-    SUBAGENT_FAILURE_STATUSES, _print_completion_line, _quiet, describe_subagent_failure, format_batch_tag,
+    SUBAGENT_FAILURE_STATUSES, _print_completion_line, _quiet, _safe_progress, child_route_metadata, describe_subagent_failure,
+    format_batch_tag,
 )
 from agent.subagents.registry import _capture_gateway_steer_authority
 from agent.subagents.results import _finalize_child_results
@@ -134,6 +135,7 @@ def _release_unstarted_child(batch: _Batch, child: Any) -> None:
     """Teardown for a child whose run never started (``_run_single_child``'s finally never runs for it)."""
     from agent.subagents.resumable import release_unstarted
     release_unstarted(child)
+    _safe_progress(getattr(child, "tool_progress_callback", None), "subagent.card_terminal", status="interrupted")
     _detach_child(batch.parent_agent, child)
     _close_child(child, "Failed to close a subagent that never started")
 
@@ -236,9 +238,13 @@ def _execute_and_aggregate(batch: _Batch, *, honor_parent_interrupt: bool = True
 
     children_by_index = {i: child for i, _, child in batch.children}
     for entry in results:
-        sid = getattr(children_by_index.get(entry.get("task_index")), "_subagent_id", None)
+        child = children_by_index.get(entry.get("task_index"))
+        sid = getattr(child, "_subagent_id", None)
         if isinstance(sid, str) and sid:
             entry["subagent_id"] = sid
+        # A child abandoned on interrupt or timeout never emits subagent.complete: settle its live card.
+        _safe_progress(getattr(child, "tool_progress_callback", None), "subagent.card_terminal",
+                       status=entry.get("status") or "completed", duration_seconds=entry.get("duration_seconds"))
     _finalize_child_results(results, batch.task_list, batch.children, batch.parent_agent)
     total_duration = round(time.monotonic() - batch.overall_start, 2)
     for entry in results:
@@ -467,6 +473,7 @@ def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str]
                           if i < len(unit.live_writers) and unit.live_writers[i] is not None
                           and unit.live_writers[i].path is not None},
         progress_fn=lambda: _batch_progress_token(child_agents), **routing,
+        children_routes=[child_route_metadata(c) for c in child_agents],  # /agents model badges
     )
 
 def _restore_parent_cancellation(unit: _Batch) -> None:

@@ -18,6 +18,7 @@ from agent.replay_cleanup import strip_stale_dangerous_confirmations
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
+from gateway.subagent_cards import route_subagent_card_event, suppress_delegate_progress
 from gateway.platforms.helpers import typing_metadata_for_turn
 from gateway.turn_context import TurnContext
 from hermes_cli.config import cfg_get
@@ -155,6 +156,7 @@ def publish_worker_tool_event(authority, session_id, generation, frame) -> bool:
 
 
 class GatewayTurnProgressMixin:
+    _subagent_cards = None  # SubagentCardTracker bound per Telegram turn (gateway/subagent_cards.py)
     # ── shared thread→loop plumbing ─────────────────────────────────────────────────────────
 
     def _schedule(self, coro, log_message: str, loop=None):
@@ -207,6 +209,8 @@ class GatewayTurnProgressMixin:
             except Exception:
                 # Best-effort: a viewer frame never blocks the failure notice below, but a lost one is logged.
                 logger.debug("Local viewer progress publish failed for %s", event_type, exc_info=True)
+        if route_subagent_card_event(self, event_type, tool_name, preview, args, kwargs):
+            return
         # Failed subagent → one clean user-facing notice, handled FIRST, before every progress-queue
         # gate: platforms with tool_progress off must still hear about a dead delegation.
         if event_type == "subagent.complete":
@@ -250,6 +254,9 @@ class GatewayTurnProgressMixin:
             or tool_name == "clarify"
             or self._agent_interrupted()
         ):
+            return
+        if self._subagent_cards is not None and suppress_delegate_progress(tool_name, args):
+            ctx.progress_queue.put(("__reset__",))  # the child's own card replaces the spawn line
             return
         # "new" mode: only report when tool changes
         if ctx.progress_mode == "new" and tool_name == ctx.last_tool[0]:

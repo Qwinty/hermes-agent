@@ -482,3 +482,28 @@ def reconcile_delegation_cards(event: dict) -> None:
 def suppress_delegate_progress(tool_name: str | None, args: dict | None) -> bool:
     """Only spawn/continue create a child card. Keep normal list/steer/stop feedback."""
     return tool_name == "delegate_task" and (args or {}).get("action") in {None, "", "spawn", "continue"}
+
+
+def bind_subagent_cards(turn_runner: Any, adapter: Any) -> None:
+    """Give a Telegram turn live subagent cards when tool progress is on and grouped, and the adapter edits."""
+    ctx = turn_runner._ctx
+    platform = getattr(ctx.source.platform, "value", ctx.source.platform)
+    edit = getattr(type(adapter), "edit_message", None)
+    if (platform != "telegram" or not ctx.tool_progress_enabled or ctx.progress_grouping == "separate"
+            or edit is None or edit is BasePlatformAdapter.edit_message):
+        return
+    turn_runner._subagent_cards = SubagentCardTracker(
+        adapter, ctx.source.chat_id, loop=ctx._loop_for_step, metadata=ctx._progress_metadata,
+        reply_to=ctx._progress_reply_to)
+
+
+def route_subagent_card_event(turn_runner: Any, event_type: str, tool_name: str | None, preview: str | None,
+                              args: dict | None, kwargs: dict) -> bool:
+    """Feed a card event to the turn's tracker; True when the event is fully handled by the card.
+
+    ``subagent.complete`` also continues to the failure notice, which must still reach the chat."""
+    tracker = turn_runner._subagent_cards
+    if tracker is None or event_type not in SUBAGENT_CARD_EVENTS:
+        return False
+    tracker.on_event(event_type, tool_name, preview, args, **kwargs)
+    return event_type != "subagent.complete"

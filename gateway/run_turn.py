@@ -39,6 +39,7 @@ from gateway.session import (
 from gateway.session_transcript import TranscriptReadError
 from gateway.run_turn_bubble_cleanup import register_bubble_cleanup, settle_turn_senders
 from gateway.run_telegram_guest import guest_turn_toolsets, is_telegram_guest_source
+from gateway.subagent_cards import bind_subagent_cards
 from gateway.turn_context import TurnContext
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
 from hermes_constants import get_hermes_home_override
@@ -1924,6 +1925,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         turn_ctx.bind_status_adapter(lambda: self._delivery_adapter_for(source))
         turn_ctx._status_chat_id = source.chat_id
         turn_ctx._status_thread_metadata = _status_thread_metadata
+        bind_subagent_cards(turn_runner, self._delivery_adapter_for(source))
         return _status_thread_metadata
 
     async def _run_agent_notify_long_running(

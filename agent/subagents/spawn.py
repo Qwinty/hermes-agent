@@ -354,6 +354,7 @@ def _build_child_agent(
     # Ownership transfer for the dedicated handle: the child's close() must release it (nothing else holds a
     # reference), and no parent teardown can close it out from under a background child (#81267).
     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
+    child_session_ref["_child_ref"] = weakref.ref(child)  # route/model/effort for the relay's card identity
     child._progress_identity_ref = child_session_ref
     child._delegate_depth, child._delegate_role = child_depth, effective_role  # post-degrade role
     # Plugins see one conversation per delegation tree.
@@ -530,6 +531,7 @@ def _build_children(
         except ValueError as exc:
             # An owner refusal can land mid-batch: the siblings built so far hold reservations.
             for _, _, built in children:
+                _safe_progress(built.tool_progress_callback, "subagent.card_terminal", status="failed")
                 _detach_child(parent_agent, built)
                 _close_child(built, "Failed to close child after a refused sibling")
             return [], str(exc)
@@ -557,6 +559,7 @@ def _build_children(
             _ident_ref = getattr(child, "_progress_identity_ref", None)
             if isinstance(_ident_ref, dict):
                 _ident_ref["delegation_id"] = live_deleg_id
+        _safe_progress(child.tool_progress_callback, "subagent.card_metadata")  # the card learns the resolved route
         children.append((i, t, child))
     return children, None
 
