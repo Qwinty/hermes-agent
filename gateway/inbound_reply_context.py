@@ -16,21 +16,6 @@ CRON_DELIVERY_PREFIX = "Cronjob Response: "
 # rich_sent_store tag on every message a wrapped delivery was split into: only the first chunk
 # carries the header, so a reply to a later chunk is recognised by its message id.
 _CRON_MARKER = "cron_delivery"
-_REPLY_SNIPPET_LIMIT = 500
-_GUEST_REPLY_SNIPPET_LIMIT = 4000
-
-
-def telegram_reply_snippet_limit(event: Any, source: Any) -> int | None:
-    """Apply the overlay's quote budgets on the Telegram bot that enabled guest mode."""
-    if getattr(event, "guest_mode_invocation", False) is True or getattr(source, "guest_mode_invocation", False) is True:
-        return _GUEST_REPLY_SNIPPET_LIMIT
-    if getattr(getattr(source, "platform", None), "value", None) == "telegram":
-        ref = getattr(source, "_transport_adapter_ref", None)
-        adapter = ref() if ref is not None else None
-        mode = getattr(adapter, "_telegram_guest_mode", None)
-        if callable(mode) and mode() is True:
-            return _REPLY_SNIPPET_LIMIT
-    return None
 
 
 def _chat_key(platform: Any, chat_id: Any) -> str:
@@ -72,10 +57,7 @@ async def recording_cron_delivery(send: Awaitable, record: Callable[..., Any]) -
     return result
 
 
-def reply_pointer(
-    reply_text: str, *, own_message: bool = False, replied_to: Optional[tuple] = None,
-    snippet_limit: int | None = None,
-) -> str:
+def reply_pointer(reply_text: str, *, own_message: bool = False, replied_to: Optional[tuple] = None) -> str:
     """The prefix line for a reply to *reply_text*; cron deliveries are framed as reference-only.
     ``replied_to`` = ``(platform, chat_id, message_id)`` finds a later chunk of a split delivery.
     A quoted bot message sent before its tool-call markup was stripped (#61217) has the markup
@@ -88,9 +70,6 @@ def reply_pointer(
         header = rich_sent_store.lookup_marker(_chat_key(platform, chat_id), message_id, _CRON_MARKER)
         if header:
             reply_text = f"{header}\n…\n{reply_text}"
-    if snippet_limit is not None and len(reply_text) > snippet_limit:
-        length = len(reply_text)
-        reply_text = f"{reply_text[:snippet_limit]}…[quote truncated: showing {snippet_limit} of {length} chars]"
     if reply_text.lstrip().startswith(CRON_DELIVERY_PREFIX):
         # Same ``[Replying to…: "…"]`` shape as every pointer: agent/context_compressor.py's
         # _GATEWAY_REPLY_POINTER_RE strips it so the quote never counts as the user's request.

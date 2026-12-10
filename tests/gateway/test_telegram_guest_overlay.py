@@ -120,10 +120,10 @@ async def test_unauthorized_summon_has_no_reply_download_or_dispatch():
 
 
 @pytest.mark.asyncio
-async def test_guest_reply_quote_budget_and_normal_reply_budget_in_guest_mode():
+async def test_guest_and_normal_reply_quotes_stay_intact_in_guest_mode():
     adapter = GuestAdapter(allow_from=["101"], guest_mode_thinking_text="")
     adapter.handle_message = AsyncMock()
-    quoted = "x" * 4000 + "end"
+    quoted = "x" * 4500 + "end"
     update = raw_update(reply_to_message=raw_summon(message_id=44, text=quoted))
     await adapter._handle_guest_update(update, None)
     guest = adapter.handle_message.await_args.args[0]
@@ -131,9 +131,10 @@ async def test_guest_reply_quote_budget_and_normal_reply_budget_in_guest_mode():
     ordinary = adapter._build_message_event(Update.de_json({
         "update_id": 50, "message": update.api_kwargs["guest_message"],
     }, message).message, MessageType.TEXT)
-    for event, limit in ((guest, 4000), (ordinary, 500)):
+    for event in (guest, ordinary):
         result = GatewayInboundMixin._prepend_inbound_reply_context(event, event.source, "ask")
-        assert "x" * limit + f"…[quote truncated: showing {limit} of 4003 chars]" in result
+        assert quoted in result
+        assert "quote truncated" not in result
         assert result.endswith("\n\nask")
 
 
