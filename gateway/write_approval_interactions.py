@@ -72,7 +72,6 @@ def _build_card(scope: wa.WriteScope, record: dict[str, Any]) -> WriteApprovalCa
 def staged_writes_for_turn(turn_runner: Any) -> Iterator[None]:
     """Capture only writes persisted by this turn and release them after reply delivery."""
     ctx = turn_runner._ctx
-    runner = turn_runner._runner
     scope = _write_scope(ctx.source, ctx.session_key, ctx.session_id)
     adapter = ctx._status_adapter
     if scope is None or not callable(getattr(type(adapter), "send_write_approval_card", None)):
@@ -86,6 +85,7 @@ def staged_writes_for_turn(turn_runner: Any) -> Iterator[None]:
     async def deliver(records: list[dict[str, Any]]) -> None:
         if _write_scope(ctx.source, ctx.session_key, ctx.session_id) != scope:
             return
+        runner = turn_runner._runner
         transport = runner._delivery_adapter_for(ctx.source)
         if not callable(getattr(type(transport), "send_write_approval_card", None)):
             return

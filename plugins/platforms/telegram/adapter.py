@@ -239,6 +239,7 @@ from plugins.platforms.telegram.telegram_guest import TelegramGuestMixin, guest_
 from plugins.platforms.telegram.telegram_forward import (
     close_forward_ingress, forward_ingress_current, offer_forward_ingress, reserve_forward_ingress, tracking_forward_ingress)
 from plugins.platforms.telegram.telegram_batching import record_ingress_parts
+from plugins.platforms.telegram.write_approval import WRITE_APPROVAL_TOPIC_ONLY, TelegramWriteApprovalMixin
 from utils import env_float, env_int
 
 # Max seconds a send/edit may sleep inline on a flood-control RetryAfter; longer penalties fail
@@ -414,7 +415,7 @@ class _PollingStallError(RuntimeError):
     """
 
 
-class TelegramAdapter(TelegramGuestMixin, TelegramContactMixin, TelegramHeldInboundMixin, TelegramReplacementMixin, TelegramTopicRoutingMixin, TelegramPendingProbeMixin, TelegramMediaFloodMixin, TelegramSendPathRecoveryMixin, TelegramVaultCodeMixin, TelegramFloodCooldownMixin, TelegramImageCompressMixin, BasePlatformAdapter):
+class TelegramAdapter(TelegramGuestMixin, TelegramWriteApprovalMixin, TelegramContactMixin, TelegramHeldInboundMixin, TelegramReplacementMixin, TelegramTopicRoutingMixin, TelegramPendingProbeMixin, TelegramMediaFloodMixin, TelegramSendPathRecoveryMixin, TelegramVaultCodeMixin, TelegramFloodCooldownMixin, TelegramImageCompressMixin, BasePlatformAdapter):
     """Telegram bot adapter: users/groups, MarkdownV2 replies, forum topics, media."""
 
     # Bound for the per-(chat_id, status_key) status-message cache; FIFO half-trim on overflow.
@@ -3789,6 +3790,8 @@ class TelegramAdapter(TelegramGuestMixin, TelegramContactMixin, TelegramHeldInbo
         kwargs["reply_to_message_id"] = reply_to_id
         kwargs.update(self._thread_kwargs_for_send(
             chat_id, thread_id, metadata, reply_to_message_id=reply_to_id, reply_to_mode=reply_to_mode))
+        if (metadata or {}).get(WRITE_APPROVAL_TOPIC_ONLY):  # a write card never falls back out of its topic
+            return await _await_with_thread_deadline(self._bot.send_message(**kwargs), timeout=_TEXT_SEND_DEADLINE, label="telegram-send")
         return await self._send_message_with_thread_fallback(**kwargs)
 
     async def _send_prompt(self, what: str, chat_id: str, metadata: Optional[dict[str, Any]], build, *,
@@ -4339,6 +4342,8 @@ class TelegramAdapter(TelegramGuestMixin, TelegramContactMixin, TelegramHeldInbo
         query = self._dm_prompt_index.track(query, self._bot)
         data = query.data or ""
         cb = self._callback_ctx(query)
+        if data.startswith("wa:"):  # staged memory/skill write card (wa:<subsystem>:<action>:<pending id>)
+            return await self._handle_write_approval_callback(query, data, cb)
         # Model picker / generic choice picker (/reasoning, /fast) need a chat id.
         for prefixes, handler, states in (
             (("mp:", "mpg:", "mpv:", "mm:", "mc:", "mb", "mx", "mg:"), self._handle_model_picker_callback, "_model_picker_state"),

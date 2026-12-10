@@ -11,13 +11,9 @@ from approval import write_approval as wa
 from gateway.config import PlatformConfig
 from gateway.write_approval_interactions import current_write_scope, staged_writes_for_turn
 from plugins.platforms.telegram.adapter import TelegramAdapter
-from plugins.platforms.telegram.write_approval import TelegramWriteApprovalMixin, WRITE_APPROVAL_TOPIC_ONLY
+from plugins.platforms.telegram.write_approval import WRITE_APPROVAL_TOPIC_ONLY
 from tools.memory_tool import MemoryStore, memory_tool
 from tools.skill_manager_tool import skill_manage
-
-
-class _CardAdapter(TelegramWriteApprovalMixin, TelegramAdapter):
-    """The adapter MRO used by Wave 2."""
 
 
 @asynccontextmanager
@@ -29,7 +25,7 @@ async def _profile_scope(_source):
 def telegram(monkeypatch):
     monkeypatch.setattr(wa, "write_approval_enabled", lambda _: True)
     source_topic = SimpleNamespace(type="private", is_forum=False)
-    adapter = _CardAdapter(PlatformConfig(enabled=True, token="123:offline-test"))
+    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="123:offline-test"))
     sent = []
 
     async def send_control(chat_id, text, *, thread_id, reply_markup, metadata, **kwargs):

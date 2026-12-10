@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from agent.i18n import t
+from gateway.write_approval_interactions import current_write_scope
 from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_remaining, parse_mute_duration, set_chat_mute
 from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
@@ -1001,7 +1002,7 @@ class GatewaySlashCommandsMixin(
         # the store persists to the same MEMORY/USER.md and honors the configured char limits).
         out = handle_pending_subcommand(
             wa.MEMORY, event.get_command_args().strip().split(), memory_store=load_on_disk_store(),
-            set_mode_fn=self._write_approval_setter("memory", event))
+            set_mode_fn=self._write_approval_setter("memory", event), scope=current_write_scope(self, event.source))
         return out if out is not None else t("gateway.memory.unknown_subcommand")
 
     async def _handle_skills_command(self, event: MessageEvent) -> str:
@@ -1016,7 +1017,7 @@ class GatewaySlashCommandsMixin(
         if gate_off and wa.pending_count(wa.SKILLS) == 0:
             return t("gateway.skills.gate_off")
         out = handle_pending_subcommand(
-            wa.SKILLS, args, set_mode_fn=self._write_approval_setter("skills", event))
+            wa.SKILLS, args, set_mode_fn=self._write_approval_setter("skills", event), scope=current_write_scope(self, event.source))
         if out is None:
             return t("gateway.skills.unknown_subcommand")
 
