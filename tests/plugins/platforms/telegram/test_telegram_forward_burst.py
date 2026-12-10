@@ -2,7 +2,8 @@
 
 Driven through the real ``_handle_text_message`` / ``_handle_media_message`` with real PTB 22 objects,
 one handler after another as ``PerChatUpdateProcessor`` runs one chat lane. ``_Wired`` applies the
-adapter seams exactly as the Wave 2 wiring adds them to ``adapter.py`` (see ``telegram_forward``).
+seams exactly as the Wave 2 wiring adds them to ``adapter.py``, ``telegram_ingress.py`` and
+``telegram_held_inbound.py`` (see the ``telegram_forward`` module).
 """
 
 import asyncio
@@ -15,25 +16,36 @@ from telegram import Bot, Update
 
 from gateway.config import PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.run_inbound import GatewayInboundMixin
 from plugins.platforms.telegram import telegram_forward
 from plugins.platforms.telegram.adapter import TelegramAdapter
 from plugins.platforms.telegram.telegram_batching import record_ingress_parts
 from plugins.platforms.telegram.telegram_forward import (
-    FORWARD_ORIGIN_ATTR, close_forward_ingress, discard_forward_ingress, extract_forward_origin,
-    forward_ingress, forward_ingress_holds_input, merge_forward_burst, offer_forward_ingress,
-    reserve_forward_ingress, tracking_forward_ingress)
+    FORWARD_ORIGIN_ATTR, STT_INPUT_ATTR, close_forward_ingress, discard_forward_ingress, extract_forward_origin,
+    forward_ingress, forward_ingress_current, forward_ingress_holds_input, forward_ingress_tasks,
+    merge_forward_burst, offer_forward_ingress, reserve_forward_ingress, split_at_cutoff, tracking_forward_ingress)
 from tests.waiting import async_wait_until
 
 MEDIA_DELAY = 0.15
 BOT = Bot("123:test")
 
 
+async def _no_transfer(_event):
+    return None
+
+
 class _Wired(TelegramAdapter):
-    """The Wave 2 seams; ``seen`` stands in for the base dispatch after ``handle_message``'s offer."""
+    """The Wave 2 seams; ``seen`` stands in for the base dispatch, ``transfer_hook`` for
+    ``apply_root_dm_topic_transfer`` (the async hook a burst can pause in)."""
+
+    transfer_hook = staticmethod(_no_transfer)
 
     async def handle_message(self, event):
         self._accept_update()
         if offer_forward_ingress(self, event):
+            return
+        await self.transfer_hook(event)
+        if not forward_ingress_current(self, event):
             return
         self.seen.append(event)
 
@@ -53,6 +65,28 @@ class _Wired(TelegramAdapter):
         super()._discard_text_debounce(session_key)
         discard_forward_ingress(self, session_key)
 
+    def holds_unadmitted_input(self):
+        return super().holds_unadmitted_input() or forward_ingress_holds_input(self)
+
+    async def _settle_delayed_inbound(self):  # telegram_held_inbound's body + the one wired line
+        self._schedule_held_inbound_redispatch()
+        while True:
+            tasks = {task for task in (
+                *self._pending_text_batch_tasks.values(), *self._pending_photo_batch_tasks.values(),
+                *self._media_group_tasks.values(), *self._committed_flush_tasks.values(),
+                *forward_ingress_tasks(self),
+                self._held_inbound_redispatch_task,
+            ) if task is not None and not task.done()}
+            if not tasks:
+                break
+            done, _ = await asyncio.wait(tasks)
+            for task in done:
+                if task.cancelled():
+                    raise RuntimeError("Telegram delayed inbound dispatch was cancelled during settlement")
+                task.result()
+        if self._pending_text_batches or self.holds_unadmitted_input():
+            raise RuntimeError("Telegram still holds unadmitted input after settlement")
+
 
 @pytest.fixture
 def adapter(monkeypatch):
@@ -71,31 +105,38 @@ def adapter(monkeypatch):
     a._cache_replied_media = AsyncMock()
     a._media_batch_delay_seconds = MEDIA_DELAY
     a.MEDIA_GROUP_WAIT_SECONDS = MEDIA_DELAY
-    a.downloads = {}  # file_id -> seconds the download takes
+    a.gates = {}  # file_id -> asyncio.Event the download waits on
+    a.fetched = []  # reservations as each download started
     counter = iter(range(1000))
 
     async def fetch(source, what, root=None):
-        await asyncio.sleep(a.downloads.get(source.file_id, 0))
+        a.fetched.append(dict(forward_ingress(a).reservations))
+        gate = a.gates.get(source.file_id)
+        if gate is not None:
+            await gate.wait()
         return SimpleNamespace(file_path=f"/f/{source.file_id}.jpg"), b"data"
     monkeypatch.setattr(mod, "fetch_telegram_file", fetch)
     for name, ext in (("cache_image_from_bytes_async", "jpg"), ("cache_audio_from_bytes_async", "ogg"),
                       ("cache_video_from_bytes_async", "mp4")):
         monkeypatch.setattr(mod, name, AsyncMock(side_effect=lambda *_a, _e=ext, **_k: f"/c/{next(counter)}.{_e}"))
+    monkeypatch.setattr("gateway.platforms.base.cache_media_bytes_async", AsyncMock(
+        side_effect=lambda raw, filename, mime_type: SimpleNamespace(path=f"/c/{filename}", media_type="text/plain",
+                                                                    kind="document")))
     yield a
 
 
-def _update(mid, *, text=None, media=None, origin=None, album=None, user=7):
+def _update(mid, *, text=None, media=None, origin=None, album=None, user=7, size=5):
     message = {"message_id": mid, "date": 1789043677, "chat": {"id": user, "type": "private", "first_name": "M"},
                "from": {"id": user, "is_bot": False, "first_name": "M"}}
     if text is not None:
         message["text"] = text
     if media == "photo":
-        message["photo"] = [{"file_id": f"p{mid}", "file_unique_id": f"p{mid}", "width": 9, "height": 9, "file_size": 5}]
+        message["photo"] = [{"file_id": f"p{mid}", "file_unique_id": f"p{mid}", "width": 9, "height": 9, "file_size": size}]
     elif media == "voice":
-        message["voice"] = {"file_id": f"v{mid}", "file_unique_id": f"v{mid}", "duration": 2, "file_size": 5}
-    elif media == "video":
-        message["video"] = {"file_id": f"m{mid}", "file_unique_id": f"m{mid}", "width": 9, "height": 9,
-                            "duration": 2, "file_size": 5}
+        message["voice"] = {"file_id": f"v{mid}", "file_unique_id": f"v{mid}", "duration": 2, "file_size": size}
+    elif media == "document":
+        message["document"] = {"file_id": f"d{mid}", "file_unique_id": f"d{mid}", "file_name": "note.txt",
+                               "mime_type": "text/plain", "file_size": size}
     if origin is not None:
         message["forward_origin"] = {"type": "hidden_user", "sender_user_name": origin, "date": 1789043600}
     if album:
@@ -111,6 +152,16 @@ async def _media(adapter, mid, media, **kw):
     await adapter._handle_media_message(_update(mid, media=media, **kw), None)
 
 
+def _batch(adapter):
+    return next(iter(forward_ingress(adapter).batches.values()))
+
+
+async def _open_burst(adapter, mid=1):
+    await _text(adapter, mid, "post", origin="Author")
+    await async_wait_until(lambda: forward_ingress(adapter).batches, timeout=2)
+    return _batch(adapter)
+
+
 async def _settle(adapter, count=1, timeout=5):
     await async_wait_until(lambda: len(adapter.seen) >= count and not forward_ingress(adapter).holds_input(),
                            timeout=timeout)
@@ -119,16 +170,21 @@ async def _settle(adapter, count=1, timeout=5):
 
 @pytest.mark.asyncio
 async def test_forwarded_voice_burst_is_one_turn_in_message_order(adapter):
-    # Each download outlasts the admission window: the in-flight reservation and the re-armed
-    # window keep the burst open, as one chat lane runs the handlers one after another.
-    adapter.downloads = {"v1": 0.3, "v2": 0.3, "v3": 0.3}
-    for mid, who in ((1, "Alice"), (2, "Bob"), (3, "Alice")):
-        await _media(adapter, mid, "voice", origin=who)
+    await _media(adapter, 1, "voice", origin="Alice")
+    batch = _batch(adapter)
+    adapter.gates["v2"] = gate = asyncio.Event()
+    slow = asyncio.create_task(_media(adapter, 2, "voice", origin="Bob"))
+    # The admitted download outlives the admission window: its reservation keeps the burst open.
+    await async_wait_until(lambda: time.time() > batch.admission_end + 0.05, timeout=2)
+    assert not adapter.seen and forward_ingress(adapter).reservations
+    gate.set()
+    await slow
+    await _media(adapter, 3, "voice", origin="Alice")
     await _settle(adapter)
     assert len(adapter.seen) == 1
     turn = adapter.seen[0]
     assert turn.message_type == MessageType.VOICE
-    assert turn.media_types == ["audio/ogg"] * 3 and len(turn.media_urls) == 3
+    assert turn.media_types == ["audio/ogg"] * 3 and turn.__dict__[STT_INPUT_ATTR] == [True] * 3
     assert turn.text.index("From: Alice") < turn.text.index("From: Bob") < turn.text.rindex("From: Alice")
     assert not forward_ingress(adapter).reservations
 
@@ -136,7 +192,6 @@ async def test_forwarded_voice_burst_is_one_turn_in_message_order(adapter):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("album", [None, "alb"])
 async def test_comment_then_forwarded_photo_burst_is_one_turn(adapter, album):
-    adapter.downloads = {"p2": 0.3}  # outlasts the comment's own quiet period
     await _text(adapter, 1, "Is this real?")
     await _media(adapter, 2, "photo", origin="Source", album=album)
     await _media(adapter, 3, "photo", origin="Source", album=album)
@@ -151,7 +206,6 @@ async def test_comment_then_forwarded_photo_burst_is_one_turn(adapter, album):
 
 @pytest.mark.asyncio
 async def test_forwarded_media_then_comment_keeps_physical_order_across_lanes(adapter):
-    adapter.downloads = {"v2": 0.05}
     await _media(adapter, 1, "photo", origin="P1")
     await _media(adapter, 2, "voice", origin="V2")   # its own lane: dispatched straight to the seam
     await _media(adapter, 3, "photo", origin="P3")   # merges into photo 1's burst buffer
@@ -162,6 +216,99 @@ async def test_forwarded_media_then_comment_keeps_physical_order_across_lanes(ad
     text = turn.text
     assert text.index("From: P1") < text.index("From: V2") < text.index("From: P3") < text.index("what do you think?")
     assert [t.split("/")[0] for t in turn.media_types] == ["image", "audio", "image"]
+
+
+@pytest.mark.asyncio
+async def test_a_late_photo_in_a_pending_burst_buffer_stays_out_of_the_turn(adapter, monkeypatch):
+    # R1 #1: the cutoff applies per physical message, not to the buffer head's arrival.
+    monkeypatch.setattr(telegram_forward, "ADMISSION_SECONDS", MEDIA_DELAY)
+    adapter._media_batch_delay_seconds = 0.6  # the photo burst buffer outlives the admission window
+    await _media(adapter, 1, "voice", origin="Voice")
+    batch = _batch(adapter)
+    await _media(adapter, 2, "photo", origin="Photo")  # inside the window, still buffered
+    await async_wait_until(lambda: time.time() > batch.admission_end + 0.05, timeout=2)
+    await _media(adapter, 3, "photo")  # plain photo after the cutoff joins the same burst buffer
+    await _settle(adapter, 2)
+    first, second = adapter.seen
+    assert [t.split("/")[0] for t in first.media_types] == ["audio", "image"]
+    assert "From: Photo" in first.text
+    assert len(second.media_urls) == 1 and "Forwarded" not in second.text
+
+
+def test_split_keeps_an_album_whole_and_cuts_single_messages():
+    def part(mid, at, album=None):
+        event = MessageEvent(text=f"m{mid}", message_id=str(mid), raw_message=SimpleNamespace(media_group_id=album))
+        event._received_at = at
+        return event
+    head = part(1, 10.0, "alb")
+    record_ingress_parts(head, part(2, 12.0, "alb"))
+    record_ingress_parts(head, part(3, 12.5))
+    inside, late = split_at_cutoff(head, 11.0)
+    assert [p.message_id for p in inside.__dict__["_telegram_ingress_parts"]] == ["1", "2"]
+    assert late.message_id == "3"
+
+
+@pytest.mark.asyncio
+async def test_forwarded_text_absorbed_by_a_plain_photo_keeps_its_origin(adapter):
+    # R1 #2a: the text-then-media pairing must not drop the comment's own forward origin.
+    await _text(adapter, 1, "look at this", origin="Author")
+    await _media(adapter, 2, "photo")
+    await _settle(adapter)
+    assert len(adapter.seen) == 1
+    turn = adapter.seen[0]
+    assert turn.text.startswith("[Forwarded message | From: Author")
+    assert "look at this" in turn.text and len(turn.media_urls) == 1
+
+
+@pytest.mark.asyncio
+async def test_origin_line_precedes_a_captionless_forwarded_document(adapter):
+    # R1 #2b: comment first, then the origin line, then the forwarded document's inlined text.
+    await _text(adapter, 1, "my take")
+    await _media(adapter, 2, "document", origin="Source")
+    await _settle(adapter)
+    turn = adapter.seen[0]
+    text = turn.text
+    assert text.index("my take") < text.index("[Forwarded message | From: Source") < text.index("[Content of note.txt]")
+    assert turn.media_text_inlined == [True]
+
+
+def _media_event(mid, mtype, mime):
+    return MessageEvent(text="", message_type=mtype, message_id=str(mid), media_urls=[f"/{mid}"], media_types=[mime])
+
+
+def test_mixed_burst_keeps_voice_on_stt_and_document_first_does_not_hide_it():
+    # R1 #3: the turn's single message_type must not route a voice note to the audio-file path.
+    turn = merge_forward_burst([_media_event(1, MessageType.DOCUMENT, "application/pdf"),
+                                _media_event(2, MessageType.VOICE, "audio/ogg")])
+    assert turn.message_type == MessageType.VOICE
+    _image, stt, files, _video = GatewayInboundMixin._classify_inbound_media(turn, False)
+    assert stt == ["/2"] and files == []
+
+
+def _wired_stt_input(event, index):  # gateway.run._event_media_is_stt_input + the I1 line
+    flags = getattr(event, STT_INPUT_ATTR, None)
+    if flags and index < len(flags) and flags[index] is not None:
+        return flags[index]
+    from gateway.run import _event_media_is_stt_input
+    return _event_media_is_stt_input(event, index)
+
+
+def test_mixed_burst_flags_each_audio_attachment_for_the_wired_classifier(monkeypatch):
+    turn = merge_forward_burst([_media_event(1, MessageType.AUDIO, "audio/mpeg"),
+                                _media_event(2, MessageType.VOICE, "audio/ogg"),
+                                _media_event(3, MessageType.PHOTO, "image/jpeg")])
+    assert turn.__dict__[STT_INPUT_ATTR] == [False, True, None]
+    import gateway.run
+    monkeypatch.setattr(gateway.run, "_event_media_is_stt_input", _wired_stt_input)
+    # gateway.run_inbound._classify_inbound_media with the I1 change: audio that is not STT input is a file.
+    stt, files = [], []
+    for i, path in enumerate(turn.media_urls):
+        if gateway.run._event_media_is_audio(turn, i):
+            if turn.message_type in {MessageType.AUDIO, MessageType.DOCUMENT} or not gateway.run._event_media_is_stt_input(turn, i):
+                files.append(path)
+            else:
+                stt.append(path)
+    assert stt == ["/2"] and files == ["/1"]
 
 
 @pytest.mark.asyncio
@@ -188,9 +335,23 @@ async def test_rejected_media_holds_no_reservation(adapter):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("media", ["document", "voice"])
+async def test_size_rejected_media_is_never_reserved(adapter, media):
+    # R1 #6: the reservation seam sits before the size checks; the size gate runs in the seam itself.
+    adapter._max_doc_bytes = 3
+    at_rejection = []
+    adapter._note_instead_of_media = lambda event, note: at_rejection.append(
+        dict(forward_ingress(adapter).reservations)) or TelegramAdapter._note_instead_of_media(event, note)
+    await _media(adapter, 1, media, size=5)
+    assert at_rejection == [{}]
+    assert not adapter.fetched and not forward_ingress(adapter).reservations
+    await _media(adapter, 2, media, size=2)  # accepted: reserved while its download runs
+    assert adapter.fetched and adapter.fetched[0]
+
+
+@pytest.mark.asyncio
 async def test_guest_and_internal_routing_bypass_an_open_burst(adapter):
-    await _text(adapter, 1, "post", origin="Author")
-    await async_wait_until(lambda: forward_ingress(adapter).batches, timeout=2)
+    await _open_burst(adapter)
     guest = adapter._build_message_event(_update(2, text="guest ask").message, MessageType.TEXT)
     guest.guest_mode_invocation = True
     guest.session_key_override = "guest:query:1"
@@ -205,9 +366,51 @@ async def test_guest_and_internal_routing_bypass_an_open_burst(adapter):
 
 
 @pytest.mark.asyncio
-async def test_input_after_the_window_waits_behind_the_burst(adapter):
+@pytest.mark.parametrize("text", ["restart gateway", "/restart"])
+async def test_gateway_controls_are_never_absorbed_into_a_burst(adapter, text):
+    # R1 #4a: base coerces the plaintext phrase to /restart only if it reaches its seam alone.
+    await _open_burst(adapter)
+    control = adapter._build_message_event(_update(2, text=text).message, MessageType.TEXT)
+    await adapter.handle_message(control)
+    assert adapter.seen == [control] and control.text == text
+    await _settle(adapter, 2)
+    assert text not in adapter.seen[1].text
+
+
+@pytest.mark.asyncio
+async def test_reset_accepted_while_a_burst_dispatches_stops_it(adapter):
+    # R1 #4b: a burst paused in the async topic-transfer hook must not dispatch after an accepted /stop.
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def paused(event):
+        if "Author" in (event.text or ""):
+            entered.set()
+            await release.wait()
+    adapter.transfer_hook = paused
+    batch = await _open_burst(adapter)
+    await asyncio.wait_for(entered.wait(), 3)
+    assert batch.dispatching
+    adapter._discard_text_debounce(batch.session_key)
+    release.set()
+    await async_wait_until(lambda: batch.task.done(), timeout=2)
+    assert not adapter.seen
+    await _text(adapter, 5, "after reset")  # input sent after the accepted reset still arrives
+    await async_wait_until(lambda: adapter.seen, timeout=2)
+    assert adapter.seen[0].text == "after reset"
+
+
+@pytest.mark.asyncio
+async def test_restart_settlement_joins_an_open_burst(adapter):
+    # R1 #5: the text flush that opens a burst hands off to a forward task settlement must await.
     await _text(adapter, 1, "post", origin="Author")
-    await async_wait_until(lambda: forward_ingress(adapter).batches, timeout=2)
+    await adapter._settle_delayed_inbound()
+    assert len(adapter.seen) == 1 and "post" in adapter.seen[0].text
+    assert not adapter.holds_unadmitted_input()
+
+
+@pytest.mark.asyncio
+async def test_input_after_the_window_waits_behind_the_burst(adapter):
+    await _open_burst(adapter)
     late = adapter._build_message_event(_update(2, text="later").message, MessageType.TEXT)
     late._received_at = time.time() + 5  # arrived after the admission window
     await adapter.handle_message(late)
@@ -226,9 +429,7 @@ async def test_plain_messages_and_busy_sessions_pass_straight_through(adapter):
 
 @pytest.mark.asyncio
 async def test_teardown_holds_ready_events_and_leaves_no_task(adapter):
-    await _text(adapter, 1, "post", origin="Author")
-    await async_wait_until(lambda: forward_ingress(adapter).batches, timeout=2)
-    task = next(iter(forward_ingress(adapter).batches.values())).task
+    task = (await _open_burst(adapter)).task
     await adapter._cancel_pending_delivery_tasks()
     assert task.done() and not forward_ingress_holds_input(adapter)
     assert [e.text for e in adapter._held_inbound_events] == ["post"]
@@ -237,8 +438,7 @@ async def test_teardown_holds_ready_events_and_leaves_no_task(adapter):
 
 @pytest.mark.asyncio
 async def test_permanent_fatal_teardown_discards(adapter):
-    await _text(adapter, 1, "post", origin="Author")
-    await async_wait_until(lambda: forward_ingress(adapter).batches, timeout=2)
+    await _open_burst(adapter)
     adapter._is_permanent_fatal = lambda: True
     await close_forward_ingress(adapter)
     assert not forward_ingress_holds_input(adapter) and not adapter._held_inbound_events
@@ -246,9 +446,7 @@ async def test_permanent_fatal_teardown_discards(adapter):
 
 @pytest.mark.asyncio
 async def test_reset_boundary_drops_the_collecting_burst(adapter):
-    await _text(adapter, 1, "post", origin="Author")
-    await async_wait_until(lambda: forward_ingress(adapter).batches, timeout=2)
-    batch = next(iter(forward_ingress(adapter).batches.values()))
+    batch = await _open_burst(adapter)
     adapter._discard_text_debounce(batch.session_key)
     await asyncio.sleep(MEDIA_DELAY * 3)  # health: allow HX013 -- proves the dropped burst never flushes
     assert not adapter.seen and batch.task.done()

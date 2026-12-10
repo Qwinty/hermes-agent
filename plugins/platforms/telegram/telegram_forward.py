@@ -7,17 +7,20 @@ turns, each without the others, and with no sign the content was forwarded at al
 
 ``ForwardIngress`` sits at the adapter's dispatch seam (``TelegramAdapter.handle_message``). A
 forwarded event opens an admission window for its text-batch lane (session, DM thread, sender).
-Everything of that lane that arrived inside the window joins one turn: the window re-arms with each
-forwarded item (a burst of forwarded voice notes downloads one after another) and waits for admitted
-media downloads still in flight and for items still sitting in the lane buffers, never longer than
-``DRAIN_SECONDS``. The turn lists the physical messages in Telegram message-id order (buffer merges
-record them, ``telegram_batching.record_ingress_parts``), each forward led by its origin line. Input
-arriving after the window waits behind the turn, so it keeps its place.
+Every physical message of that lane that arrived inside the window joins one turn (an album joins
+whole when its first item did): the window re-arms with each forwarded item (a burst of forwarded
+voice notes downloads one after another) and waits for admitted media downloads still in flight and
+for items still sitting in the lane buffers, never longer than ``DRAIN_SECONDS``. The turn lists the
+physical messages in Telegram message-id order (buffer merges and the text-then-media pairing record
+them, ``telegram_batching.record_ingress_parts``), each forward led by its origin line. Messages
+arriving after the window wait behind the turn, so they keep their place.
 
-Never batched: commands, internal or guest-routed events (their session is named, not derived from
-the lane), and anything for a session already running a turn (the base busy queue owns those).
-Media the handler rejects (unauthorized, observed-only, stickers) is never reserved, and every
-reservation is released when its handler returns, so a rejected item cannot hold a later turn.
+Never batched: commands (slash, and the plaintext gateway controls base coerces to one), internal or
+guest-routed events (their session is named, not derived from the lane), and anything for a session
+already running a turn (the base busy queue owns those). Media the handler rejects (unauthorized,
+observed-only, stickers, over the size limit) is never reserved, and every reservation is released
+when its handler returns, so a rejected item cannot hold a later turn. A reset boundary (``/stop``,
+``/new``, ``/reset``) drops a collecting burst and stops one that is already dispatching.
 """
 from __future__ import annotations
 
@@ -29,8 +32,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from gateway.platforms.base import coerce_plaintext_gateway_command
 from gateway.platforms.event import MessageEvent, MessageType
-from plugins.platforms.telegram.telegram_batching import ingress_parts, ingress_snapshot, pad_inline_flags
+from plugins.platforms.telegram.telegram_batching import (
+    INGRESS_PARTS_ATTR, ingress_parts, ingress_snapshot, pad_inline_flags)
 from plugins.platforms.telegram.telegram_media_group import CAPTION_TEXT_ATTR, ITEM_NOTES_ATTR, item_notes
 
 logger = logging.getLogger(__name__)
@@ -43,7 +48,11 @@ _POLL_SECONDS = 0.02
 
 # Private event attributes (``event.metadata`` is allowlisted by native admission).
 FORWARD_ORIGIN_ATTR = "_telegram_forward_origin"
+# Per attachment of a merged turn: True = a voice note (auto-STT), False = an audio file (file path),
+# None = not audio. A burst mixes both, which the turn's one ``message_type`` cannot say.
+STT_INPUT_ATTR = "_media_stt_input"
 _OWNED_ATTR = "_telegram_forward_owned"
+_BATCH_ATTR = "_telegram_forward_batch"
 _LANE_ATTR = "_telegram_forward_lane"
 _STATE_ATTR = "_telegram_forward_ingress"
 
@@ -114,53 +123,43 @@ def forward_attribution(origin: dict[str, str]) -> str:
     return "[" + " | ".join(parts) + "]"
 
 
-def _own_text(event: MessageEvent) -> str:
-    raw = event.raw_message
-    for name in ("caption", "text"):
-        value = getattr(raw, name, None)
-        if isinstance(value, str) and value:
-            return value
-    return ""
-
-
-def _attributed_text(event: MessageEvent, line: str) -> str:
-    """The item's text with its origin line placed before the forwarded content, not before a comment
-    the text-then-media pairing absorbed into it (comment first, then the forwarded caption)."""
-    text = event.text or ""
-    own = _own_text(event)
-    at = text.find(own) if own else -1
-    if at > 0:
-        return f"{text[:at].rstrip()}\n\n{line}\n{text[at:]}"
-    if own:  # the item starts with (or rewrote) its own caption/text: forwarded content leads
-        return f"{line}\n{text}" if text else line
-    tail = ""
-    for note in reversed(item_notes(event)):  # adapter notes (too large, …) stay after the line
-        if text.endswith(note):
-            text, tail = text[:-len(note)].rstrip("\n"), f"\n\n{note}{tail}"
-    head = f"{text}\n\n{line}" if text else line  # a captionless forward: any text left is the user's comment
-    return head + tail
-
+# -- Merge -----------------------------------------------------------------------------------------
 
 def _message_order(event: MessageEvent) -> int:
     mid = str(event.message_id or "")
     return int(mid) if mid.isdigit() else 0
 
 
+def _stt_flags(item: MessageEvent) -> list[Optional[bool]]:
+    """Per attachment of one physical message: voice note (True), audio file (False), else None."""
+    flags: list[Optional[bool]] = []
+    for index in range(len(item.media_urls)):
+        mime = (item.media_types[index] if index < len(item.media_types) else "").lower()
+        audio = mime.startswith("audio/") or (mime in {"", "application/octet-stream"}
+                                              and item.message_type in {MessageType.VOICE, MessageType.AUDIO})
+        flags.append((item.message_type == MessageType.VOICE) if audio else None)
+    return flags
+
+
 def merge_forward_burst(events: list[MessageEvent]) -> MessageEvent:
     """One turn from the batch: physical messages in Telegram message-id order (downloads may finish out
-    of order), each forward led by its origin line (repeated only when the origin changes)."""
+    of order), each forward led by its origin line (repeated only when the origin changes). A comment
+    the text-then-media pairing absorbed is its own part, so the origin line always leads the forward."""
     items = sorted((part for event in events for part in ingress_parts(event)), key=_message_order)
     result = ingress_snapshot(items[0])
     result.media_urls, result.media_types, result.media_text_inlined, result.media_filenames = [], [], [], []
-    texts, last_line, notes = [], None, []
+    texts, last_line, notes, stt = [], None, [], []
     for index, item in enumerate(items):
         origin = forward_origin(item)
         line = forward_attribution(origin) if origin else None
-        body = _attributed_text(item, line) if line and line != last_line else (item.text or "")
+        body = item.text or ""
+        if line and line != last_line:
+            body = f"{line}\n{body}" if body else line
         last_line = line
         if body:
             texts.append(body)
         notes += item_notes(item)
+        stt += _stt_flags(item)
         flags = pad_inline_flags(result) + pad_inline_flags(item)
         result.extend_media(item)
         result.media_text_inlined = flags
@@ -172,12 +171,37 @@ def merge_forward_burst(events: list[MessageEvent]) -> MessageEvent:
                     setattr(result, attr, getattr(item, attr))
         if result.message_type == MessageType.TEXT and item.media_urls:
             result.message_type = item.message_type
+    if any(stt):  # a voice note anywhere: the turn is a VOICE turn (STT), audio files flagged per attachment
+        result.message_type = MessageType.VOICE
+    if any(flag is not None for flag in stt):
+        result.__dict__[STT_INPUT_ATTR] = stt
     result.text = "\n\n".join(texts)
     result.__dict__.pop(CAPTION_TEXT_ATTR, None)  # the text was rebuilt; no album merge follows
     result.__dict__[ITEM_NOTES_ATTR] = notes
     result.__dict__[FORWARD_ORIGIN_ATTR] = forward_origin(items[0])
     result.__dict__[_OWNED_ATTR] = True
     return result
+
+
+def split_at_cutoff(event: MessageEvent, cutoff: float) -> tuple[Optional[MessageEvent], Optional[MessageEvent]]:
+    """``(inside, late)``: the physical messages of ``event`` that arrived by ``cutoff`` and those after.
+    An album is one unit, judged by its earliest item; any other message is judged on its own (a plain
+    photo sent after the window that joined a forwarded photo's burst buffer stays out of the turn)."""
+    parts = ingress_parts(event)
+    units: dict[Any, list[MessageEvent]] = {}
+    for index, part in enumerate(parts):
+        album = getattr(part.raw_message, "media_group_id", None)
+        units.setdefault(("album", album) if isinstance(album, str) and album else ("msg", index), []).append(part)
+    inside, late = [], []
+    for unit in units.values():
+        (inside if min(_arrival(p) for p in unit) <= cutoff else late).extend(unit)
+    if not late:
+        return event, None
+    if not inside:
+        return None, event
+    carrier = ingress_snapshot(inside[0])  # merged later from its parts
+    carrier.__dict__[INGRESS_PARTS_ATTR] = inside
+    return carrier, (late[0] if len(late) == 1 else merge_forward_burst(late))
 
 
 # -- Coordinator -----------------------------------------------------------------------------------
@@ -192,6 +216,7 @@ class _Batch:
     later: list = field(default_factory=list)
     task: Optional[asyncio.Task] = None
     dispatching: bool = False
+    discarded: bool = False
 
 
 @dataclass(frozen=True)
@@ -206,14 +231,38 @@ def _arrival(event: MessageEvent) -> float:
     return getattr(event, "_received_at", None) or time.time()
 
 
+def _is_gateway_control(event: MessageEvent) -> bool:
+    """A plaintext admin phrase (``restart gateway``) base turns into a slash command at its seam."""
+    probe = copy.copy(event)
+    coerce_plaintext_gateway_command(probe)
+    return probe.text != event.text
+
+
 def _bypasses(event: MessageEvent) -> bool:
     """Events the coordinator never holds: its own merged turn, commands, and session-named routing
     (internal events, guest summons): those never merge into, or wait behind, a chat lane."""
     return bool(
         event.__dict__.get(_OWNED_ATTR) or event.internal or event.source is None
-        or event.message_type == MessageType.COMMAND or event.get_command()
+        or event.message_type == MessageType.COMMAND or event.get_command() or _is_gateway_control(event)
         or str((event.metadata or {}).get("gateway_session_key") or "").strip()
         or getattr(event, "guest_mode_invocation", False) or getattr(event, "session_key_override", None))
+
+
+def _download_admitted(adapter: Any, msg: Any) -> bool:
+    """The media handler will download this attachment: same size gates as its cache paths."""
+    if getattr(msg, "sticker", None):
+        return False
+    if getattr(msg, "photo", None):
+        return True
+    doc = getattr(msg, "document", None)
+    if doc is not None:
+        size = getattr(doc, "file_size", None)
+        return bool(size) and size <= adapter._max_doc_bytes
+    for name in ("voice", "audio", "video", "video_note"):
+        media = getattr(msg, name, None)
+        if media is not None:
+            return adapter._telegram_media_size_allowed(media, name)[0]
+    return False
 
 
 class ForwardIngress:
@@ -241,6 +290,8 @@ class ForwardIngress:
     # Reservations: an admitted media download in flight keeps its lane's open window waiting.
 
     def reserve(self, msg: Any, event: MessageEvent) -> None:
+        if not _download_admitted(self.adapter, msg):
+            return  # rejected by size (or nothing to download): it only gets a note, never holds a turn
         key, session_key = self.lane(event)
         self.reservations[id(msg)] = _Reservation(key, session_key, bool(forward_origin(event)), time.time())
 
@@ -269,12 +320,13 @@ class ForwardIngress:
         key, session_key = self.lane(event)
         batch = self.batches.get(key)
         if batch is not None:
-            if not batch.dispatching and _arrival(event) <= batch.admission_end:
-                batch.events.append(event)
-                if is_forwarded(event):  # a burst keeps arriving: re-arm, bounded by the drain
+            inside, late = (None, event) if batch.dispatching else split_at_cutoff(event, batch.admission_end)
+            if inside is not None:
+                batch.events.append(inside)
+                if is_forwarded(inside):  # a burst keeps arriving: re-arm, bounded by the drain
                     batch.admission_end = min(batch.drain_end, max(batch.admission_end, time.time() + self.admission_seconds()))
-            else:
-                batch.later.append(event)  # after the window: waits behind the turn, keeps its order
+            if late is not None:
+                batch.later.append(late)  # after the window: waits behind the turn, keeps its order
             return True
         if session_key in getattr(self.adapter, "_active_sessions", {}):
             return False
@@ -296,6 +348,7 @@ class ForwardIngress:
             batch.dispatching = True
             count = len(batch.events)
             merged = merge_forward_burst(batch.events)
+            merged.__dict__[_BATCH_ATTR] = batch  # a reset accepted mid-dispatch stops it (``is_current``)
             batch.events = [merged]
             if self.adapter._should_drop_delayed_delivery():
                 for event in batch.events + batch.later:
@@ -319,25 +372,45 @@ class ForwardIngress:
                 self.batches.pop(batch.key)
         self._draining.append(batch)
         try:
-            while batch.later:  # removed only once dispatched: a teardown mid-dispatch still holds it
-                await self.adapter.handle_message(batch.later[0])
-                batch.later.pop(0)
+            while batch.later and not batch.discarded:
+                event = batch.later[0]  # removed only once dispatched: a teardown mid-dispatch still holds it
+                await self.adapter.handle_message(event)
+                if batch.later and batch.later[0] is event:
+                    batch.later.pop(0)
         finally:
             if batch in self._draining:
                 self._draining.remove(batch)
 
+    def is_current(self, event: MessageEvent) -> bool:
+        """False for a merged turn whose burst a reset boundary discarded while it was dispatching."""
+        batch = event.__dict__.get(_BATCH_ATTR)
+        return batch is None or not batch.discarded
+
     def invalidate(self, session_key: str) -> None:
-        """A reset boundary (``/stop``, ``/new``, ``/reset``) for ``session_key``: drop its collecting batch."""
+        """A reset boundary (``/stop``, ``/new``, ``/reset``) for ``session_key``: drop its collecting
+        burst, and stop one already dispatching (``is_current``) along with the input queued behind it."""
         for key, batch in list(self.batches.items()):
-            if batch.session_key != session_key or batch.dispatching:
+            if batch.session_key != session_key:
                 continue
             self.batches.pop(key)
-            batch.events, batch.later = [], []
+            batch.discarded = True
+            batch.later = []
+            if batch.dispatching:
+                continue  # its dispatch checks ``is_current`` after the async topic-transfer hook
+            batch.events = []
             if batch.task is not None and batch.task is not asyncio.current_task():
                 batch.task.cancel()
+        for batch in self._draining:
+            if batch.session_key == session_key:
+                batch.discarded = True
+                batch.later = []
         for msg_id, reservation in list(self.reservations.items()):
             if reservation.session_key == session_key:
                 self.reservations.pop(msg_id, None)
+
+    def live_tasks(self) -> list[asyncio.Task]:
+        batches = list(self.batches.values()) + list(self._draining)
+        return [b.task for b in batches if b.task is not None and not b.task.done()]
 
     def holds_input(self) -> bool:
         return bool(self.batches or self._draining)
@@ -352,7 +425,7 @@ class ForwardIngress:
         current = asyncio.current_task()
         tasks = [b.task for b in batches if b.task is not None and b.task is not current and not b.task.done()]
         for batch in batches:
-            if hold:
+            if hold and not batch.discarded:
                 for event in batch.events + batch.later:
                     self.adapter._hold_inbound_event(event, where="forward-burst-teardown", schedule=False)
             batch.events, batch.later = [], []
@@ -362,7 +435,7 @@ class ForwardIngress:
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
-# -- Adapter seams (wired in ``adapter.py``) ------------------------------------------------------
+# -- Adapter seams (wired in ``adapter.py`` / ``telegram_held_inbound.py`` / ``telegram_ingress.py``) --
 
 def forward_ingress(adapter: Any) -> ForwardIngress:
     state = adapter.__dict__.get(_STATE_ATTR)
@@ -376,8 +449,14 @@ def offer_forward_ingress(adapter: Any, event: MessageEvent) -> bool:
     return forward_ingress(adapter).offer(event)
 
 
+def forward_ingress_current(adapter: Any, event: MessageEvent) -> bool:
+    """``handle_message`` seam after the topic-transfer hook: False drops a burst a reset discarded."""
+    state = adapter.__dict__.get(_STATE_ATTR)
+    return state is None or state.is_current(event)
+
+
 def reserve_forward_ingress(adapter: Any, msg: Any, event: MessageEvent) -> None:
-    """Media handler seam, once the item passed every gate and before its download."""
+    """Media handler seam, once the item passed every gate and before its download (size-checked here)."""
     forward_ingress(adapter).reserve(msg, event)
 
 
@@ -385,6 +464,12 @@ def discard_forward_ingress(adapter: Any, session_key: str) -> None:
     state = adapter.__dict__.get(_STATE_ATTR)
     if state is not None:
         state.invalidate(session_key)
+
+
+def forward_ingress_tasks(adapter: Any) -> list[asyncio.Task]:
+    """Collecting and draining burst tasks, for restart settlement to join."""
+    state = adapter.__dict__.get(_STATE_ATTR)
+    return state.live_tasks() if state is not None else []
 
 
 def forward_ingress_holds_input(adapter: Any) -> bool:

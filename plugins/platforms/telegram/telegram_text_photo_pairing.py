@@ -22,7 +22,7 @@ from typing import Any, Optional
 
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import caption_is_command
-from plugins.platforms.telegram.telegram_batching import adopt_routing
+from plugins.platforms.telegram.telegram_batching import adopt_routing, record_ingress_parts
 from plugins.platforms.telegram.telegram_media_group import CAPTION_TEXT_ATTR, tracking_album_items
 
 # Upper bound on how long a due text flush waits for a claiming image's download.
@@ -93,6 +93,9 @@ def absorb_claimed_text(adapter: Any, msg: Any, event: MessageEvent) -> None:
     if adapter._pending_text_batches.get(key) is not pending or adapter._text_batch_key(routed) != key:
         return  # flushed already (claim wait expired), or another lane
     adopt_routing(event, routed)
+    # Each physical message stays its own part: a forward burst (``telegram_forward``) keeps the comment's
+    # own forward origin and puts every origin line before its forwarded content, not after the comment.
+    record_ingress_parts(event, pending)
     adapter._pending_text_batches.pop(key, None)
     task = adapter._pending_text_batch_tasks.pop(key, None)
     if task is not None and not task.done():
