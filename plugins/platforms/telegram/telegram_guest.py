@@ -217,7 +217,7 @@ class TelegramGuestMixin:
                     raise
             return await self._raw_answer_guest_query(
                 query_id, self._guest_article_result(query_id, text, format_markdown=False))
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- return a safe failure across the raw Bot API boundary
             logger.warning("[%s] Guest answer failed (%s)", self.name, type(exc).__name__)
             return SendResult(success=False, error="Telegram guest answer failed")
 
@@ -274,7 +274,7 @@ class TelegramGuestMixin:
             return SendResult(
                 success=True, message_id=inline_message_id, raw_response=response,
             )
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- classify raw inline edit errors without logging payloads
             if "not modified" in str(exc).lower():
                 return SendResult(success=True, message_id=inline_message_id)
             if self._is_guest_inline_message_invalid_error(exc):
@@ -457,7 +457,7 @@ class TelegramGuestMixin:
             result = await self._answer_guest_thinking(query_id, text)
             if not result.success:
                 logger.warning("[%s] Telegram guest placeholder was rejected", self.name)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- a failed placeholder still admits the guest turn
             logger.warning("[%s] Telegram guest placeholder failed (%s)", self.name, type(exc).__name__)
 
     async def _handle_guest_update(self, update: Any, _context: Any) -> None:
@@ -544,7 +544,7 @@ class TelegramGuestMixin:
         except _GuestAttachmentTooLarge:
             event.text = self._append_observed_note(event.text, too_big)
             return
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- report SDK or cache failures and keep the text turn
             logger.warning("[%s] Telegram guest attachment download failed (%s)", self.name, type(exc).__name__)
             cached = None
         if cached is None:

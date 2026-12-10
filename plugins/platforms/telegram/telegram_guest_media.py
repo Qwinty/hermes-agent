@@ -66,6 +66,16 @@ def _staging_user(adapter, state):
     return int(user)
 
 
+async def _delete_staged_message(adapter, user, message_id):
+    from telegram.error import TelegramError
+
+    try:
+        await adapter._bot.delete_message(chat_id=user, message_id=message_id)
+    except TelegramError as exc:
+        # Keep a staged file_id usable when Telegram refuses the cleanup.
+        logger.warning("Guest staging cleanup failed in authorized caller DM (%s)", type(exc).__name__)
+
+
 async def _cache_photo(adapter, user, source, *, local=False):
     handle = await asyncio.to_thread(open, source, "rb") if local else None
     try:
@@ -80,15 +90,7 @@ async def _cache_photo(adapter, user, source, *, local=False):
                 raise ValueError("Telegram staging returned no photo")
             return message.photo[-1].file_id
         finally:
-            try:
-                await adapter._bot.delete_message(
-                    chat_id=user, message_id=message.message_id
-                )
-            except Exception:
-                # Deletion failure must not drop an otherwise deliverable image.
-                logger.warning(
-                    "Guest photo staging cleanup failed in authorized caller DM"
-                )
+            await _delete_staged_message(adapter, user, message.message_id)
     finally:
         if handle:
             handle.close()
@@ -118,10 +120,7 @@ async def _cache_file(adapter, user, path, kind, name=None):
             kind = "document"
         return kind, file_id
     finally:
-        try:
-            await adapter._bot.delete_message(chat_id=user, message_id=message.message_id)
-        except Exception:
-            logger.warning("Guest file staging cleanup failed in authorized caller DM")
+        await _delete_staged_message(adapter, user, message.message_id)
 
 
 def _kinds(state):
@@ -212,7 +211,7 @@ async def edit_guest_media_text(adapter, inline_id, text, *, finalize):
         remember_guest_text(adapter, query_id, text)
         try:
             return await _render(adapter, inline_id, state)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- restore the prior caption after any rendering or raw API failure
             if "not modified" in str(exc).lower():
                 return SendResult(success=True, message_id=inline_id)
             state.text = previous_text
@@ -241,7 +240,7 @@ async def send_guest_file(adapter, query_id, path, caption=None, kind="document"
             state.kinds.append(kind)
             state.labels.append(str(caption or "")[:1024])
             return await _render(adapter, inline_id, state)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- roll back staged state on upload or edit failure without logging filenames
             if "not modified" in str(exc).lower():
                 return SendResult(success=True, message_id=inline_id)
             state.photos, state.labels, state.kinds = old
@@ -255,7 +254,8 @@ def adapter_error(exc):
 
 
 async def send_guest_image_file(adapter, query_id, path, caption=None):
-    return await send_guest_images(adapter, query_id, [(Path(path).absolute().as_uri(), caption)])
+    absolute_path = await asyncio.to_thread(Path(path).absolute)
+    return await send_guest_images(adapter, query_id, [(absolute_path.as_uri(), caption)])
 
 
 async def send_guest_images(adapter, query_id, images):
@@ -299,7 +299,7 @@ async def send_guest_images(adapter, query_id, images):
                 state.kinds.append("photo")
                 state.labels.append(str(label or "")[:1024])
             return await _render(adapter, inline_id, state)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- roll back the batch on upload or edit failure without logging sources
             if "not modified" in str(exc).lower():
                 return SendResult(success=True, message_id=inline_id)
             state.photos, state.labels, state.kinds = old_photos, old_labels, old_kinds

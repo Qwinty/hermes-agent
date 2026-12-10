@@ -118,6 +118,7 @@ class GatewayTelegramGuestMixin:
         from gateway.run import _runtime_agent_kwargs
         from hermes_cli.runtime_provider import resolve_runtime_provider
 
+        # Provider plugins can raise outside AuthError; keep the resolved default route on failure.
         try:
             runtime = resolve_runtime_provider(
                 requested=provider or runtime_kwargs.get("requested_provider") or runtime_kwargs.get("provider"),
@@ -125,7 +126,7 @@ class GatewayTelegramGuestMixin:
                 explicit_api_key=api_key or None,
                 target_model=target or model or None,
             )
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- provider errors may carry credentials
             logger.warning("Telegram guest model override unavailable (%s)", type(exc).__name__)
             return model, runtime_kwargs
         resolved = _runtime_agent_kwargs(runtime)
