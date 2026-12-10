@@ -982,6 +982,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     raise WakeNotAccepted(str(exc), reason=exc.reason) from exc
             else:
                 await admit_internal_event(adapter, synth_event)
+            if evt.get("type") == "async_delegation":  # Only after a new admission succeeds.
+                from gateway.subagent_completion_notice import send_async_delegation_notice
+                await send_async_delegation_notice(self, adapter, source, evt)
             return True
         except WakeNotAccepted as exc:
             # Permanent only on proof: a pin the authority's state shows gone (/new, #141562) or a
@@ -1583,6 +1586,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             "response. If a result does not change the current conclusion, absorb it silently.]"
         )
         consolidated = "\n\n".join([header, *blocks])
+        primary_evt = dict(primary_evt, _coalesced_delegations=[event for event, _ in siblings])
         if getattr(self, 'session_authority', None) is not None:
             from gateway.session_automation import producer_identity
             from agent.completion_notices.rendering import completion_resumes_parent, delegation_wakes_parent
