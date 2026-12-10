@@ -82,8 +82,8 @@ class TestSkillPendingDiffBatch(unittest.TestCase):
             {"action": "patch", "name": "newprobe",
              "old_string": "Step 1.", "new_string": "Step ONE."},
             {"action": "write_file", "name": "newprobe",
-             "file_path": "ref.md", "file_content": "x\n"},
-            {"action": "patch", "name": "newprobe", "file_path": "ref.md",
+             "file_path": "references/ref.md", "file_content": "x\n"},
+            {"action": "patch", "name": "newprobe", "file_path": "references/ref.md",
              "old_string": "x", "new_string": "y"},
         ]}}
         out = self.wa.skill_pending_diff(rec)
@@ -91,9 +91,19 @@ class TestSkillPendingDiffBatch(unittest.TestCase):
         self.assertIn("-Step 1.", out)
         self.assertIn("+Step ONE.", out)
         # write_file labels its own file, and the following patch diffs against its content
-        self.assertIn("a/ref.md", out)
+        self.assertIn("a/references/ref.md", out)
         self.assertIn("-x", out)
         self.assertIn("+y", out)
+
+    def test_preview_refuses_file_traversal(self):
+        outside_text = "OUTSIDE_SKILL_DIFF_SENTINEL"
+        with open(os.path.join(self.home, ".env"), "w", encoding="utf-8") as f:
+            f.write(outside_text + "\n")
+        rec = {"payload": {"action": "write_file", "name": "probe",
+                           "file_path": "../../.env", "file_content": "replacement\n"}}
+        out = self.wa.skill_pending_diff(rec)
+        self.assertIn("Path traversal ('..') is not allowed", out)
+        self.assertNotIn(outside_text, out)
 
     def test_batch_numbering_ignores_non_dict_ops(self):
         rec = {"id": "ghi789", "payload": {"action": "batch", "operations": [
@@ -149,7 +159,7 @@ class TestSkillPendingDiffBatch(unittest.TestCase):
             {"action": "patch", "name": "probe",
              "old_string": "Step 1.", "new_string": "Step ONE."},
             # op 2: write_file whose target must still show a diff against the UNfolded base
-            {"action": "write_file", "name": "probe", "file_path": "ref.md",
+            {"action": "write_file", "name": "probe", "file_path": "references/ref.md",
              "file_content": "z\n"},
         ]}}
         with open(os.path.join(self.home, "skills", "probe", "SKILL.md"), "w",
