@@ -1,0 +1,6 @@
+name: deepgram
+version: 1.0.0
+description: Deepgram Nova speech-to-text for prerecorded audio
+kind: backend
+requires_env:
+  - DEEPGRAM_API_KEY
