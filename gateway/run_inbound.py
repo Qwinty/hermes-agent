@@ -21,7 +21,7 @@ from pathlib import Path
 
 from agent.i18n import t
 from gateway.config import Platform
-from gateway.inbound_reply_context import reply_pointer
+from gateway.inbound_reply_context import reply_pointer, telegram_reply_snippet_limit
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.run_busy import approval_input_words
 from gateway.run_inbound_media import record_vision_note, rehome_inbound_media
@@ -1690,11 +1690,12 @@ class GatewayInboundMixin(
             # Always inject the reply-to pointer even when the quoted text is already in history:
             # it's disambiguation (*which* prior message), not deduplication.
             # Adapters resolve the original message (or the user's native partial quote).
-            # A preview here silently loses later list items and code; keep that context intact.
             reply_text = event.reply_to_text
             own = bool(getattr(event, "reply_to_is_own_message", False))
             replied_to = (source.platform, source.chat_id, event.reply_to_message_id)
-            message_text = f"{reply_pointer(str(reply_text), own_message=own, replied_to=replied_to)}\n\n{message_text}"
+            pointer = reply_pointer(str(reply_text), own_message=own, replied_to=replied_to,
+                                    snippet_limit=telegram_reply_snippet_limit(event, source))
+            message_text = f"{pointer}\n\n{message_text}"
 
         # Discord: the triggering message id goes on the per-turn user message, never the cached
         # system prompt — it changes every turn and would bust the agent-cache signature. It is
