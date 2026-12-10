@@ -59,6 +59,20 @@ def test_format_footer_all_fields(monkeypatch, tmp_path):
     assert out == "gpt-5.4 · 68% · ~/projects/hermes"
 
 
+@pytest.mark.parametrize(("effort", "expected"), [
+    (" High ", "gpt-5.4 · high · 20%"),
+    ("medium", "gpt-5.4 · medium · 20%"),
+    ("none", "gpt-5.4 · none · 20%"),
+    (None, "gpt-5.4 · 20%"),
+])
+def test_build_footer_renders_optional_reasoning_effort(effort, expected):
+    config = {"display": {"runtime_footer": {"enabled": True, "fields": ["model", "reasoning", "context_pct"]}}}
+    assert build_footer_line(
+        user_config=config, platform_key="telegram", model="openai/gpt-5.4",
+        reasoning_effort=effort, context_tokens=20, context_length=100,
+    ) == expected
+
+
 def test_format_footer_skips_missing_context_length():
     out = format_runtime_footer(
         model="openai/gpt-5.4",

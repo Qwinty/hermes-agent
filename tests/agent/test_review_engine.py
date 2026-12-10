@@ -110,6 +110,7 @@ def test_load_review_credentials_cfg_reads_config(monkeypatch):
         lambda: {"auxiliary": {"review": {
             "provider": "openrouter",
             "model": "anthropic/claude-opus-4.6",
+            "reasoning_effort": "high",
         }}},
     )
     cfg = re_mod._load_review_credentials_cfg()
@@ -119,7 +120,19 @@ def test_load_review_credentials_cfg_reads_config(monkeypatch):
         "base_url": "",
         "api_key": "",
         "api_mode": "",
+        "reasoning_effort": "high",
     }
+
+
+def test_load_review_credentials_cfg_keeps_disabled_effort_for_inherited_route(monkeypatch):
+    monkeypatch.setattr(
+        "hermes_cli.config.load_config_readonly",
+        lambda: {"auxiliary": {"review": {"provider": "auto", "reasoning_effort": False}}},
+    )
+    cfg = re_mod._load_review_credentials_cfg()
+    assert cfg["provider"] == ""
+    assert cfg["reasoning_effort"] is False
+
 
 def test_load_review_credentials_cfg_auto_means_inherit(monkeypatch):
     monkeypatch.setattr(

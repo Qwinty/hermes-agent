@@ -137,8 +137,7 @@ def build_review_task(snapshot: list[dict[str, str]], user_prompt: str = "", loa
 
 
 def _load_review_credentials_cfg() -> Optional[dict[str, Any]]:
-    """``auxiliary.review`` as a delegation-credentials dict, or None when unconfigured (provider auto/empty
-    and no model/base_url) so the reviewer inherits the parent's credentials."""
+    """Load the trusted review route and effort, or None when unconfigured."""
     try:
         from hermes_cli.config import load_config_readonly
         review = (load_config_readonly().get("auxiliary") or {}).get("review") or {}
@@ -150,7 +149,11 @@ def _load_review_credentials_cfg() -> Optional[dict[str, Any]]:
     cfg = {k: str(review.get(k) or "").strip() for k in ("provider", "model", "base_url", "api_key", "api_mode")}
     if cfg["provider"].lower() == "auto":
         cfg["provider"] = ""
-    if not (cfg["provider"] or cfg["model"] or cfg["base_url"]):
+    effort = review.get("reasoning_effort")
+    # Keep YAML false so the child can disable reasoning on an inherited route.
+    if effort or effort is False:
+        cfg["reasoning_effort"] = effort
+    if not (cfg["provider"] or cfg["model"] or cfg["base_url"] or "reasoning_effort" in cfg):
         return None
     return cfg
 

@@ -132,7 +132,7 @@ class TestMultiSelectCallbacks:
         from tools.clarify_tool import _clean_answer, mark_recommended
         adapter = _make_adapter()
         msg = _prompt(adapter, "cidR")
-        cm.register("cidR", "sk-multi", "Pick", mark_recommended(["red", "green"]), multi_select=True)
+        cm.register("cidR", "sk-multi", "Pick", mark_recommended(["red", "green"], 0), multi_select=True)
 
         await _tap(adapter, msg, "cl:cidR:t0")
         await _tap(adapter, msg, "cl:cidR:t1")

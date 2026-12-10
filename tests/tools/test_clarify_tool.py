@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from tools.clarify_tool import (
     clarify_tool,
     MAX_CHOICES,
@@ -128,30 +130,32 @@ class TestClarifyToolMultiSelect:
 class TestClarifyRecommendedLabel:
     """The first choice is the agent's pick and is labelled as such.
 
-    The schema tells the model to order choices best-first, so the tool tags
-    element 0 with "(Recommended)" at the one platform-agnostic entry point —
-    CLI, TUI, desktop, and messaging adapters all inherit the same label. The
-    label is presentation only: it never appears in the answer the agent reads.
+    An explicit recommendation renders on every surface. The label stays out of the tool result.
     """
 
-    def test_first_choice_is_labelled(self):
+    @pytest.mark.parametrize(("recommendation", "displayed"), [
+        ({"recommended_index": 2}, ["Rebase", "Merge (Recommended)"]),
+        ({}, ["Rebase", "Merge"]),
+        ({"recommended_index": 1}, ["Rebase", "Merge"]),
+        ({"recommended_index": 7}, ["Rebase", "Merge"]),
+        ({"recommended_index": False}, ["Rebase", "Merge"]),
+    ])
+    def test_explicit_recommendation_labels_original_choice(self, recommendation, displayed):
+        from tools.registry import registry
         seen = []
 
         def cb(questions):
-            seen.extend(questions[0]["choices"] or [])
+            seen.extend(questions[0]["choices"])
             return _reply({"q0": seen[1]})
 
-        _ask(cb, [{"question": "Pick", "choices": ["Rebase", "Merge"]}])
-        assert seen == ["Rebase (Recommended)", "Merge"]
-
-    def test_answer_strips_the_label(self):
-        """Picking the recommended option returns the bare option text."""
-        def cb(questions):
-            return _reply({"q0": questions[0]["choices"][0]})
-
-        result = _ask(cb, [{"question": "Pick", "choices": ["Rebase", "Merge"]}])
+        handler = registry.get_entry("clarify").handler
+        result = json.loads(handler(
+            {"questions": [{"question": "Pick", "choices": ["Rebase", "", "Merge"], **recommendation}]},
+            callback=cb,
+        ))
+        assert seen == displayed
         response = result["responses"][0]
-        assert response["user_response"] == "Rebase"
+        assert response["user_response"] == "Merge"
         assert response["choices_offered"] == ["Rebase", "Merge"]
 
     def test_multi_select_answers_strip_the_label(self):
@@ -161,6 +165,7 @@ class TestClarifyRecommendedLabel:
         result = _ask(cb, [{
             "question": "Pick some",
             "choices": ["Rebase", "Merge", "Squash"],
+            "recommended_index": 1,
             "multi_select": True,
         }])
         assert result["responses"][0]["user_response"] == ["Rebase", "Merge"]
@@ -173,7 +178,7 @@ class TestClarifyRecommendedLabel:
             seen.extend(questions[0]["choices"] or [])
             return _reply({"q0": seen[0]})
 
-        _ask(cb, [{"question": "Confirm", "choices": ["Ship it"]}])
+        _ask(cb, [{"question": "Confirm", "choices": ["Ship it"], "recommended_index": 0}])
         assert seen == ["Ship it"]
 
     def test_label_is_not_doubled(self):
@@ -184,7 +189,7 @@ class TestClarifyRecommendedLabel:
             seen.extend(questions[0]["choices"] or [])
             return _reply({"q0": seen[0]})
 
-        _ask(cb, [{"question": "Pick", "choices": ["Rebase (recommended)", "Merge"]}])
+        _ask(cb, [{"question": "Pick", "choices": ["Rebase (recommended)", "Merge"], "recommended_index": 0}])
         assert seen == ["Rebase (recommended)", "Merge"]
 
     def test_open_ended_unaffected(self):
@@ -286,12 +291,12 @@ class TestClarifyBatchValidation:
             return _reply({"q0": "a", "q1": "Loose layout"})
 
         _ask(cb, [
-            {"question": "Pick letter", "choices": ["a", "b", "c", "d", "e", "f"]},
-            {"question": "Pick layout", "choices": ["Loose layout", "Tight"]},
+            {"question": "Pick letter", "choices": ["a", "b", "c", "d", "e", "f"], "recommended_index": 4},
+            {"question": "Pick layout", "choices": ["Loose layout", "Tight"], "recommended_index": 0},
         ])
         q0, q1 = seen["questions"]
         assert len(q0["choices"]) == MAX_CHOICES
-        assert q0["choices"][0] == "a (Recommended)"
+        assert q0["choices"] == ["a", "b", "c", "d"]
         assert q1["choices"] == ["Loose layout (Recommended)", "Tight"]
 
     def test_batch_internal_ids_are_stable(self):

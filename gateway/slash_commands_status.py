@@ -351,6 +351,9 @@ class GatewayStatusCommandsMixin:
             lines.append(t("gateway.status.model_provider", model=fields["model"], provider=fields["provider"]) + fallback)
         elif fields["model"]:
             lines.append(t("gateway.status.model", model=fields["model"]) + fallback)
+        reasoning_line = self._status_reasoning_line(source, session_key, model_name)
+        if reasoning_line:
+            lines.append(reasoning_line)
         from agent.context_breakdown import context_display_source
         mark = "~" if context_display_source(getattr(status_agent, "context_compressor", None)) != "provider_usage" else ""
         if context_total:
@@ -383,6 +386,22 @@ class GatewayStatusCommandsMixin:
         lines += ["", t("gateway.status.platforms", platforms=', '.join(p.value for p in self.adapters))]
         lines += await asyncio.to_thread(self._status_egress_lines, source)
         return "\n".join(lines)
+
+    def _status_reasoning_line(self, source, session_key: str, model: str) -> str:
+        """Show the effort resolved for this session and its effective model."""
+        try:
+            with self._profile_scope_for_source(source):
+                config = self._resolve_session_reasoning_config(
+                    source=source, session_key=session_key, model=model,
+                )
+        except Exception:  # health: allow BLE001 -- /status is fail-open
+            logger.debug("/status could not resolve reasoning effort", exc_info=True)
+            return ""
+        if config is not None and config.get("enabled") is False:
+            effort = t("gateway.reasoning.level_disabled")
+        else:
+            effort = (config or {}).get("effort") or t("gateway.reasoning.level_default")
+        return t("gateway.status.reasoning_effort", effort=effort)
 
     def _status_egress_lines(self, source) -> list[str]:
         """What /egress shows, under the owning profile (slash dispatch does not bind it on a

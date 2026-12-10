@@ -100,6 +100,30 @@ def _make_runner(session_entry: SessionEntry, *, platform: Platform = Platform.T
 
 
 @pytest.mark.asyncio
+async def test_status_shows_configured_and_session_reasoning_effort(monkeypatch):
+    event = _make_event("/status")
+    session_entry = SessionEntry(
+        session_key=build_session_key(event.source), session_id="sess-reasoning",
+        created_at=datetime.now(), updated_at=datetime.now(),
+        platform=Platform.TELEGRAM, chat_type="dm",
+    )
+    runner = _make_runner(session_entry)
+    monkeypatch.setattr("gateway.run._load_gateway_config", lambda: {
+        "agent": {"reasoning_effort": "medium"},
+    })
+    configured = await runner._handle_status_command(event)
+    assert "**Reasoning effort:** `medium`" in configured
+
+    runner._set_session_reasoning_override(session_entry.session_key, {"enabled": True, "effort": "high"})
+    overridden = await runner._handle_status_command(event)
+    assert "**Reasoning effort:** `high`" in overridden
+
+    runner._set_session_reasoning_override(session_entry.session_key, {"enabled": False})
+    disabled = await runner._handle_status_command(event)
+    assert "**Reasoning effort:** `none (disabled)`" in disabled
+
+
+@pytest.mark.asyncio
 async def test_status_command_reads_token_totals_from_session_db():
     """Regression test for #17158: /status must source token totals from the
     SQLite store (where run_agent.py persists them) and sum all component

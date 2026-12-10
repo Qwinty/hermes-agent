@@ -10,19 +10,22 @@ MAX_QUESTIONS = 5  # independent questions per call
 # Per-choice cap. Surfaces wrap long choice text (newlines kept), so anything longer is rejected here, at the
 # source, instead of a surface silently dropping a choice that ``choices_offered`` still reports as shown.
 MAX_CHOICE_CHARS = 8000
-# Applied to the first choice here (not per-surface) so every adapter renders it identically.
+# Apply an explicit recommendation here so every adapter renders it identically.
 RECOMMENDED_LABEL = "(Recommended)"
 _UNAVAILABLE = "Clarify tool is not available in this execution context."
-_SHAPE = "Pass questions=[{question, choices?, multi_select?}]; a single question is a one-entry array."
+_SHAPE = "Pass questions=[{question, choices?, multi_select?, recommended_index?}]; a single question is a one-entry array."
 
 
-def mark_recommended(choices: list[str]) -> list[str]:
-    """Suffix the first choice (schema says best-first) with RECOMMENDED_LABEL; idempotent,
-    and a lone choice is left untouched (nothing to prefer it over)."""
-    first = str(choices[0]).strip() if choices else ""
-    if len(choices) < 2 or first != strip_recommended(first):
+def mark_recommended(choices: list[str], recommended_index: int | None = None) -> list[str]:
+    """Label an explicitly recommended choice when there is another option."""
+    if len(choices) < 2 or recommended_index is None:
         return choices
-    return [f"{first} {RECOMMENDED_LABEL}"] + list(choices[1:])
+    recommended = choices[recommended_index]
+    if recommended != strip_recommended(recommended):
+        return choices
+    marked = list(choices)
+    marked[recommended_index] = f"{recommended} {RECOMMENDED_LABEL}"
+    return marked
 
 
 def strip_recommended(text: str) -> str:
@@ -49,8 +52,7 @@ def _clean_answer(raw, multi: bool):
 
 def _normalize_questions(questions) -> tuple:
     """Validate ``questions`` -> ``(normalized, error)``. Entries carry ``qid`` (stable wire id
-    ``q<index>`` surfaces key answers by), ``question``, decorated ``choices``, bare
-    ``choices_offered`` and ``multi_select``."""
+    ``q<index>`` surfaces key answers by), bare choices, and the index into those choices."""
     if not isinstance(questions, list) or not questions:
         return None, f"questions must be a non-empty array. {_SHAPE}"
     if len(questions) > MAX_QUESTIONS:
@@ -63,6 +65,7 @@ def _normalize_questions(questions) -> tuple:
         if not text:
             return None, f"questions[{index}].question must be non-empty text."
         choices = item.get("choices")
+        recommended_index = None
         if choices is not None:
             if not isinstance(choices, list) or not all(isinstance(c, str) for c in choices):
                 return None, f"questions[{index}].choices must be a list of strings."
@@ -70,7 +73,14 @@ def _normalize_questions(questions) -> tuple:
                 if len(choice.strip()) > MAX_CHOICE_CHARS:
                     return None, (f"questions[{index}].choices[{pos}] is {len(choice.strip())} characters; the limit is "
                                   f"{MAX_CHOICE_CHARS}. Move detail into the question text and resend.")
-            cleaned = [c.strip() for c in choices if c.strip()][:MAX_CHOICES]
+            indexed = [(pos, choice.strip()) for pos, choice in enumerate(choices) if choice.strip()][:MAX_CHOICES]
+            cleaned = [choice for _, choice in indexed]
+            requested_index = item.get("recommended_index")
+            if type(requested_index) is int:
+                # The tool index names an original choice, before blank removal and truncation.
+                recommended_index = next(
+                    (pos for pos, (original, _) in enumerate(indexed) if original == requested_index), None
+                )
             if choices and not cleaned:
                 # A card with no options strands the turn: say so instead of silently asking open-ended.
                 return None, (f"questions[{index}].choices has {len(choices)} entries but all are blank. "
@@ -78,7 +88,7 @@ def _normalize_questions(questions) -> tuple:
             choices = cleaned or None
         normalized.append({
             "qid": f"q{index}", "question": text,
-            "choices": mark_recommended(list(choices)) if choices else None,
+            "recommended_index": recommended_index,
             "choices_offered": list(choices) if choices else None,
             "multi_select": bool(item.get("multi_select")) and bool(choices)})
     return normalized, None
@@ -138,8 +148,11 @@ def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
     shown = []
     for q in normalized:
         offered = prose(q["choices_offered"])
-        shown.append({**q, "question": prose([q["question"]])[0], "choices_offered": offered,
-                      "choices": mark_recommended(list(offered)) if offered else None})
+        shown.append({
+            "qid": q["qid"], "question": prose([q["question"]])[0], "choices_offered": offered,
+            "multi_select": q["multi_select"],
+            "choices": mark_recommended(offered, q["recommended_index"]) if offered else None,
+        })
     # Observers see the questions only; the answers stay in the tool result.
     with human_input_request("clarify", prompt="\n".join(str(q["question"]) for q in shown)) as human:
         try:
@@ -165,8 +178,8 @@ CLARIFY_SCHEMA = {
         "one-entry array, and several INDEPENDENT questions belong in ONE "
         "call (one form beats a chain of clarify calls; if one answer would "
         "change another question, ask separately). Per question: "
-        "single-select (put your recommended "
-        "option FIRST, the UI marks it '(Recommended)' and auto-appends an "
+        "single-select (set recommended_index to mark a choice "
+        "'(Recommended)'; the UI auto-appends an "
         "'Other' free-text row), multi-select (multi_select=true), or "
         "open-ended (omit choices). Options go ONLY in `choices`, never "
         "enumerated inside the question text (choices render as pickable "
@@ -188,8 +201,9 @@ CLARIFY_SCHEMA = {
                 "maxItems": MAX_QUESTIONS,
                 "description": (
                     "The question(s). Each: question text (options excluded), "
-                    "optional choices (recommended first; omit for free-text), "
-                    "optional multi_select. Responses come back in question "
+                    "optional choices (omit for free-text), optional recommended_index "
+                    "(0-based index of the recommended choice), and optional multi_select. "
+                    "Responses come back in question "
                     "order with the question text echoed."
                 ),
                 "items": {
@@ -202,6 +216,11 @@ CLARIFY_SCHEMA = {
                             "maxItems": MAX_CHOICES,
                         },
                         "multi_select": {"type": "boolean"},
+                        "recommended_index": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": MAX_CHOICES - 1,
+                        },
                     },
                     "required": ["question"],
                 },

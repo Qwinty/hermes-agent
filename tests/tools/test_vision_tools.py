@@ -25,6 +25,15 @@ from tools.vision_tools import (
     check_vision_requirements,
 )
 
+def test_vision_tool_description_prefers_visible_image():
+    from tools.registry import registry
+
+    description = registry.get_schema("vision_analyze")["description"].lower()
+    assert "cannot see yet" in description
+    assert "already visible" in description
+    assert "use region" in description
+
+
 # A minimal but STRUCTURALLY VALID 1x1 RGB PNG (passes PIL verify/decode).
 # The proactive corrupt-image gates (salvaged #53307/#76896) now reject
 # magic-bytes-only fakes, so fixtures must be real images. Trailing padding

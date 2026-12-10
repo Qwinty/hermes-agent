@@ -468,6 +468,7 @@ gateway:
     last_activity: "**Gníomhaíocht is déanaí:** {timestamp}"
     model: "**Samhail:** `{model}`"
     model_provider: "**Samhail:** `{model}` ({provider})"
+    reasoning_effort: "**Leibhéal réasúnaíochta:** `{effort}`"
     context: "**Comhthéacs:** {used} / {total} ({pct}%)"
     context_used: "**Comhthéacs:** ~{used} comhartha"
     tokens: "**Comharthaí billeáilte ar feadh an tsaoil:** {tokens} _(ní méid do chomhthéacs reatha; úsáid `/context`)_"
