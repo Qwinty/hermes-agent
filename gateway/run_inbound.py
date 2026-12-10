@@ -1536,9 +1536,9 @@ class GatewayInboundMixin(
             if _event_media_is_image(event, i):
                 image_paths.append(path)
             if _event_media_is_audio(event, i):
-                if event.message_type in {MessageType.AUDIO, MessageType.DOCUMENT}:
+                if not _event_media_is_stt_input(event, i):  # AUDIO/DOCUMENT turns, or a flagged audio file
                     audio_file_paths.append(path)
-                elif not pending_stt_prepared and _event_media_is_stt_input(event, i):
+                elif not pending_stt_prepared:
                     audio_paths.append(path)
             if mtype.startswith("video/") or (not mtype and event.message_type == MessageType.VIDEO):
                 video_paths.append(path)

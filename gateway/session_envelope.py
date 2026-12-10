@@ -85,7 +85,7 @@ def _drop_remote_media(event):
         return [values[index] for index in kept] if values else values
     return replace(event, text='\n'.join(filter(None, [event.text, *notes])), media_urls=keep(urls),
                    media_types=keep(types), media_text_inlined=keep(event.media_text_inlined),
-                   media_filenames=keep(event.media_filenames))
+                   media_filenames=keep(event.media_filenames), media_stt_input=keep(event.media_stt_input))
 
 
 def _refuse(event, reason, clause):
@@ -114,6 +114,11 @@ def _media_clause(event):
         return 'media_filenames'
     if len(names) not in (0, len(urls)):
         return 'media_filenames_length'
+    stt = event.media_stt_input
+    if stt is not None and (not isinstance(stt, list) or not all(item is None or type(item) is bool for item in stt)):
+        return 'media_stt_input'
+    if stt is not None and len(stt) != len(urls):
+        return 'media_stt_input_length'
     return None
 
 
@@ -297,6 +302,8 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
                                  media_text_inlined=list(event.media_text_inlined))
         if any(event.media_filenames):  # absent when unnamed: older admissions keep their fingerprint
             envelope['event']['media_filenames'] = list(event.media_filenames)
+        if event.media_stt_input is not None:  # absent when unset (legacy rows restore it as None)
+            envelope['event']['media_stt_input'] = list(event.media_stt_input)
     # Keep the private dispatch key so previously committed text-only rows recover
     # under the same authority; optional media/context fields extend that envelope.
     payload = {'text': event.text, 'native_text_v1': envelope}
