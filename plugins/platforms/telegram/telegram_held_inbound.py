@@ -9,6 +9,7 @@ from typing import Optional
 
 from gateway.platforms.event import MessageEvent
 from gateway.platforms.helpers import cancel_task
+from plugins.platforms.telegram.telegram_forward import forward_ingress_holds_input, forward_ingress_tasks
 
 logger = logging.getLogger("plugins.platforms.telegram.adapter")
 
@@ -128,7 +129,7 @@ class TelegramHeldInboundMixin:
             tasks = {task for task in (
                 *self._pending_text_batch_tasks.values(), *self._pending_photo_batch_tasks.values(),
                 *self._media_group_tasks.values(), *self._committed_flush_tasks.values(),
-                self._held_inbound_redispatch_task,
+                *forward_ingress_tasks(self), self._held_inbound_redispatch_task,
             ) if task is not None and not task.done()}
             if not tasks:
                 break
@@ -171,7 +172,7 @@ class TelegramHeldInboundMixin:
         albums and photo bursts before their flush, a flush committed but not dispatched, held updates."""
         return bool(self._media_group_events or self._media_group_tasks or self._pending_photo_batches
                     or self._pending_photo_batch_tasks or getattr(self, "_committed_flush_tasks", None)
-                    or self._held_inbound_events)
+                    or self._held_inbound_events or forward_ingress_holds_input(self))
 
     def _salvage_buffered_inbound(self) -> None:
         """Hold every buffered batch (text, photo burst, album) at teardown, before the maps are cleared."""

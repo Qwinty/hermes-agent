@@ -1,9 +1,9 @@
 """A Telegram forward gesture reaches the agent as one turn (forwarded voice notes, media, comment).
 
 Driven through the real ``_handle_text_message`` / ``_handle_media_message`` with real PTB 22 objects,
-one handler after another as ``PerChatUpdateProcessor`` runs one chat lane. ``_Wired`` applies the
-seams exactly as the Wave 2 wiring adds them to ``adapter.py``, ``telegram_ingress.py`` and
-``telegram_held_inbound.py`` (see the ``telegram_forward`` module).
+one handler after another as ``PerChatUpdateProcessor`` runs one chat lane, on the production
+``TelegramAdapter`` with the ``telegram_forward`` seams wired into ``adapter.py``, ``telegram_ingress.py``
+and ``telegram_held_inbound.py``.
 """
 
 import asyncio
@@ -22,77 +22,18 @@ from plugins.platforms.telegram import telegram_forward
 from plugins.platforms.telegram.adapter import TelegramAdapter
 from plugins.platforms.telegram.telegram_batching import record_ingress_parts
 from plugins.platforms.telegram.telegram_forward import (
-    FORWARD_ORIGIN_ATTR, close_forward_ingress, discard_forward_ingress, extract_forward_origin,
-    forward_ingress, forward_ingress_current, forward_ingress_holds_input, forward_ingress_tasks,
-    merge_forward_burst, offer_forward_ingress, reserve_forward_ingress, split_at_cutoff, tracking_forward_ingress)
+    FORWARD_ORIGIN_ATTR, close_forward_ingress, extract_forward_origin, forward_ingress, forward_ingress_holds_input,
+    merge_forward_burst, offer_forward_ingress, split_at_cutoff)
 from tests.waiting import async_wait_until
 
 MEDIA_DELAY = 0.15
 BOT = Bot("123:test")
 
 
-class _Wired(TelegramAdapter):
-    """The Wave 2 seams over the real ``TelegramAdapter.handle_message`` → ``BasePlatformAdapter.handle_message``
-    path; ``seen`` records what the base admitted (``_start_session_processing``)."""
-
-    async def handle_message(self, event):
-        self._accept_update()
-        if offer_forward_ingress(self, event):
-            return
-        await super().handle_message(event)
-
-    def _ingress_event_current(self, event):
-        return forward_ingress_current(self, event)
-
-    _handle_media_message = tracking_forward_ingress(TelegramAdapter._handle_media_message)
-
-    def _enqueue_text_event(self, event):
-        existing = self._pending_text_batches.get(self._text_batch_key(event))
-        if existing is not None:
-            record_ingress_parts(existing, event)
-        super()._enqueue_text_event(event)
-
-    async def _cancel_pending_delivery_tasks(self):
-        await close_forward_ingress(self)
-        await super()._cancel_pending_delivery_tasks()
-
-    def _discard_text_debounce(self, session_key):
-        super()._discard_text_debounce(session_key)
-        discard_forward_ingress(self, session_key)
-
-    def holds_unadmitted_input(self):
-        return super().holds_unadmitted_input() or forward_ingress_holds_input(self)
-
-    async def _settle_delayed_inbound(self):  # telegram_held_inbound's body + the one wired line
-        self._schedule_held_inbound_redispatch()
-        while True:
-            tasks = {task for task in (
-                *self._pending_text_batch_tasks.values(), *self._pending_photo_batch_tasks.values(),
-                *self._media_group_tasks.values(), *self._committed_flush_tasks.values(),
-                *forward_ingress_tasks(self),
-                self._held_inbound_redispatch_task,
-            ) if task is not None and not task.done()}
-            if not tasks:
-                break
-            done, _ = await asyncio.wait(tasks)
-            for task in done:
-                if task.cancelled():
-                    raise RuntimeError("Telegram delayed inbound dispatch was cancelled during settlement")
-                task.result()
-        if self._pending_text_batches or self.holds_unadmitted_input():
-            raise RuntimeError("Telegram still holds unadmitted input after settlement")
-
-
 @pytest.fixture
 def adapter(monkeypatch):
     import plugins.platforms.telegram.adapter as mod
-    original_claim = mod.claim_pending_text
-
-    def claim_and_reserve(adapter, msg, event):  # wiring: reserve right after the claim, before any await
-        original_claim(adapter, msg, event)
-        reserve_forward_ingress(adapter, msg, event)
-    monkeypatch.setattr(mod, "claim_pending_text", claim_and_reserve)
-    a = _Wired(PlatformConfig(enabled=True, token="123:test"))
+    a = TelegramAdapter(PlatformConfig(enabled=True, token="123:test"))
     a.seen = []
     a.set_message_handler(AsyncMock())
     a._start_session_processing = lambda event, _key, **_kw: a.seen.append(event) or True

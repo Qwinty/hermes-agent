@@ -14,6 +14,7 @@ had just cancelled.
 from typing import Any
 
 from gateway.platforms.event import MessageEvent, MessageType
+from plugins.platforms.telegram.telegram_forward import discard_forward_ingress
 
 
 def contact_text(contact) -> str:
@@ -56,6 +57,7 @@ class TelegramContactMixin:
         stale-lock heal); the photo/album buffers are this adapter's debounce, so they go too (#81370)."""
         super()._discard_text_debounce(session_key)
         discard_session_media_buffers(self, session_key)
+        discard_forward_ingress(self, session_key)
 
 
 def _drop_matching(adapter: Any, pending: dict, tasks: dict, session_key: str) -> int:

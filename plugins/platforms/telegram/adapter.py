@@ -236,6 +236,9 @@ from plugins.platforms.telegram.telegram_topic_routing import TelegramTopicRouti
 from plugins.platforms.telegram.telegram_vault_code import TelegramVaultCodeMixin
 from plugins.platforms.telegram.telegram_image_compress import TelegramImageCompressMixin
 from plugins.platforms.telegram.telegram_guest import TelegramGuestMixin, guest_routed
+from plugins.platforms.telegram.telegram_forward import (
+    close_forward_ingress, forward_ingress_current, offer_forward_ingress, reserve_forward_ingress, tracking_forward_ingress)
+from plugins.platforms.telegram.telegram_batching import record_ingress_parts
 from utils import env_float, env_int
 
 # Max seconds a send/edit may sleep inline on a flood-control RetryAfter; longer penalties fail
@@ -2700,8 +2703,13 @@ class TelegramAdapter(TelegramGuestMixin, TelegramContactMixin, TelegramHeldInbo
 
     async def handle_message(self, event: MessageEvent) -> None:
         self._accept_update()
+        if offer_forward_ingress(self, event):  # a forward gesture's parts wait for one merged turn
+            return
         await apply_root_dm_topic_transfer(self, event)  # opt-in dm_topic_auto_transfer (#139136)
         await super().handle_message(event)
+
+    def _ingress_event_current(self, event: MessageEvent) -> bool:
+        return forward_ingress_current(self, event)
 
     def set_topic_transfer_fn(self, fn: Optional[TopicTransferFn]) -> None:
         """Install the runner's root-DM topic-transfer hook (``dm_topic_auto_transfer``); None clears."""
@@ -3049,6 +3057,7 @@ class TelegramAdapter(TelegramGuestMixin, TelegramContactMixin, TelegramHeldInbo
     async def _cancel_pending_delivery_tasks(self) -> None:
         """Cancel every delayed-delivery task family before disconnect completes (media-group, photo-batch, text-batch flushes plus
         polling recovery all sit behind ``asyncio.sleep()`` and would dispatch ``handle_message`` into a torn-down session)."""
+        await close_forward_ingress(self)
         current_task = asyncio.current_task()
         pending_tasks = self._collect_live_tasks(
             [
@@ -5852,6 +5861,8 @@ class TelegramAdapter(TelegramGuestMixin, TelegramContactMixin, TelegramHeldInbo
             self._hold_inbound_event(event, where="text-enqueue")
             return
         existing = self._pending_text_batches.get(self._text_batch_key(event))
+        if existing is not None:
+            record_ingress_parts(existing, event)
         before, merged = getattr(existing, "text", None), merged_typed_text(existing, event)
         super()._enqueue_text_event(event)
         if merged is not None and existing.text != before:  # merged (not dropped)
@@ -6092,6 +6103,7 @@ class TelegramAdapter(TelegramGuestMixin, TelegramContactMixin, TelegramHeldInbo
             await self._surface_media_cache_failure(msg, event, "attachment", e, display_name=getattr(doc, "file_name", None) or None)
         return False
 
+    @tracking_forward_ingress
     @tracking_media_items
     async def _handle_media_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming media messages, downloading images to local cache."""
@@ -6120,6 +6132,7 @@ class TelegramAdapter(TelegramGuestMixin, TelegramContactMixin, TelegramHeldInbo
             return
         event = self._apply_telegram_group_observe_attribution(event)
         claim_pending_text(self, msg, event)  # before the first await: the comment typed just before waits for us
+        reserve_forward_ingress(self, msg, event)
         # Cache photo locally: Telegram's file URLs expire (~1 hour) before vision may run.
         if msg.photo:
             try:
