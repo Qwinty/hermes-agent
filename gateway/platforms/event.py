@@ -157,6 +157,9 @@ class MessageEvent:
     # file kept on the file path, None = decided by MIME and ``message_type``. ``None`` (no list) for
     # every event but a merged turn mixing both (Telegram forward bursts). Appended for positional compat.
     media_stt_input: Optional[list[Optional[bool]]] = None
+    guest_mode_invocation: bool = False
+    # Subset of media_urls supplied by the quoted Telegram message.
+    reply_to_media_urls: list[str] = field(default_factory=list)
 
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)

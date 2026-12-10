@@ -111,6 +111,17 @@ class SessionSource:
     # (gateway/session_detached.py). It replaces the chat's key, so nothing keyed by route reaches
     # the chat's current conversation, and delivery goes nowhere.
     detached_route: Optional[str] = field(default=None, repr=False, compare=False)
+    # Trusted local Telegram ingress. Native admission snapshots the lane separately;
+    # neither field is a grant nor part of the platform-neutral wire source.
+    guest_mode_invocation: bool = field(default=False, repr=False, compare=False)
+    session_key_override: Optional[str] = field(default=None, repr=False, compare=False)
+
+    def restore_telegram_guest_lane(self, lane: str | None) -> None:
+        """Restore the guest route from the local session index or native admission."""
+        if (self.platform == Platform.TELEGRAM and self.chat_id.startswith("guest:") and lane
+                and lane.startswith("telegram:guest-session:") and not _is_path_unsafe(lane)):
+            self.guest_mode_invocation = True
+            self.session_key_override = lane
 
     def __post_init__(self) -> None:
         # Mirror scope_id/guild_id onto each other (scope_id wins) so readers of EITHER agree.
@@ -623,6 +634,10 @@ class SessionEntry:
         if _is_path_unsafe(session_key, strict=False):
             raise ValueError("Invalid session_key: potential directory traversal detected")
 
+        if origin is not None and ":telegram:guest-session:" in session_key:
+            _, _, root = session_key.partition(":telegram:guest-session:")
+            origin.restore_telegram_guest_lane(f"telegram:guest-session:{root}")
+
         defaults = {f.name: f.default for f in fields(cls)}
         plain = {n: data.get(n, defaults[n]) for n in cls._PLAIN_FIELDS + cls._RESET_FIELDS}
         plain["expiry_finalized"] = data.get("expiry_finalized", data.get("memory_flushed", False))
@@ -763,6 +778,11 @@ def build_session_key(
     """
     if detached := detached_route_of(source):
         return detached
+    if source.platform == Platform.TELEGRAM and getattr(source, "guest_mode_invocation", False) is True:
+        lane = source.session_key_override
+        if not lane or not lane.startswith("telegram:guest-session:") or _is_path_unsafe(lane, strict=True):
+            raise ValueError("Invalid Telegram guest session key")
+        return f"{_session_key_namespace(profile or source.profile)}:{lane}"
     is_dm = source.chat_type == "dm"
     chat_id = source.chat_id
     if is_dm and source.platform == Platform.WHATSAPP:

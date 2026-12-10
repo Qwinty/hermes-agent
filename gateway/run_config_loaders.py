@@ -354,9 +354,9 @@ class GatewayConfigLoadersMixin:
 
     def _resolve_session_reasoning_config(
         self, *, source: Optional[SessionSource] = None, session_key: Optional[str] = None,
-        model: str = "",
+        model: str = "", user_config: Optional[dict] = None,
     ) -> dict | None:
-        """Session ``/reasoning --session`` > per-model ``agent.reasoning_overrides`` > global.
+        """Session ``/reasoning --session`` > Telegram guest > per-model ``agent.reasoning_overrides`` > global.
 
         ``model`` must be the session's *effective* model (session ``/model`` override included);
         empty uses ``model.default``.
@@ -370,6 +370,14 @@ class GatewayConfigLoadersMixin:
         if (policy := local_policy(self, source)) is not None:
             # A local session runs its frozen (or followed) level, not the profile's.
             return policy.current_reasoning_config(self, resolved_session_key)
+        from gateway.run_telegram_guest import is_telegram_guest_source
+        if is_telegram_guest_source(source):
+            if user_config is None:
+                from gateway.run import _load_gateway_config
+                user_config = _load_gateway_config()
+            guest_reasoning = self._parse_telegram_guest_mode_reasoning_config(user_config)
+            if guest_reasoning is not None:
+                return guest_reasoning
         return self._load_reasoning_config(model)
 
     def _set_session_reasoning_override(self, session_key: str, reasoning_config: Optional[dict]) -> None:
