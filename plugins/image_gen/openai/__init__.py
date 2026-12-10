@@ -7,8 +7,10 @@ endpoint's credential → ``OPENAI_API_KEY``."""
 
 from __future__ import annotations
 
+import base64
 import io
 import logging
+import mimetypes
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -107,8 +109,6 @@ def _load_image_bytes(ref: str) -> tuple[bytes, str]:
         name = ref.split("?", 1)[0].rsplit("/", 1)[-1] or "image.png"
         return resp.content, name
     if lower.startswith("data:"):
-        import base64
-
         header, _, b64 = ref.partition(",")
         ext = (header.split("image/", 1)[1].split(";", 1)[0] if "image/" in header else "") or "png"
         return base64.b64decode(b64), f"image.{ext}"
@@ -126,6 +126,34 @@ def _named_bytes_io(ref: str) -> io.BytesIO:
     bio = io.BytesIO(data)
     bio.name = fname
     return bio
+
+
+def _reference_limit(cfg: dict[str, Any]) -> int:
+    try:
+        return min(16, max(1, int(cfg.get("max_reference_images", 16))))
+    except (TypeError, ValueError):
+        return 16
+
+
+def _image_data_url(ref: str) -> str:
+    # Resolve remote images with the same guarded downloader as multipart edits.
+    data, filename = _load_image_bytes(ref)
+    mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def _gateway_fields(cfg: dict[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for key in ("response_format", "output_format", "background", "input_fidelity",
+                "moderation", "aspect_ratio", "resolution"):
+        value = cfg.get(key)
+        if isinstance(value, str) and value.strip():
+            fields[key] = value.strip()
+    for key in ("output_compression", "partial_images"):
+        value = cfg.get(key)
+        if isinstance(value, int):
+            fields[key] = value
+    return fields
 
 
 class OpenAIImageGenProvider(StaticImageGenProvider):
@@ -146,7 +174,8 @@ class OpenAIImageGenProvider(StaticImageGenProvider):
 
     def capabilities(self) -> dict[str, Any]:
         # images.edit() accepts up to 16 source images.
-        return {"modalities": ["text", "image"], "max_reference_images": 16}
+        limit = _reference_limit(load_image_gen_config("openai"))
+        return {"modalities": ["text", "image"], "max_reference_images": limit}
 
     def generate(
         self, prompt: str, aspect_ratio: str = DEFAULT_ASPECT_RATIO, *,
@@ -169,27 +198,44 @@ class OpenAIImageGenProvider(StaticImageGenProvider):
         if err:
             return err
         tier_id, meta = _resolve_model()
-        size = size_for(aspect)
-        sources = collect_source_images(image_url, reference_image_urls, limit=16)
+        cfg = load_image_gen_config("openai")
+        sizes = cfg.get("sizes")
+        size_override = cfg.get("size") or (sizes.get(aspect) if isinstance(sizes, dict) else None)
+        size = str(size_override or "").strip() or size_for(aspect)
+        sources = collect_source_images(image_url, reference_image_urls, limit=_reference_limit(cfg))
         is_edit = bool(sources)
         fail = error_factory("openai", aspect, model=tier_id, prompt=prompt)
         client = _build_client(openai, base_url, api_key)
 
-        # gpt-image-2 returns b64_json unconditionally and REJECTS
-        # ``response_format`` as an unknown parameter. Don't send it.
-        # A custom (non-catalog) model id carries no quality tier: gateways reject unknown enum values.
+        # GPT Image rejects response_format on the native endpoint. Send it only
+        # when the user explicitly configures it for a gateway.
         request: dict[str, Any] = dict(model=meta["api_model"], prompt=prompt, size=size, n=1)
-        if meta["quality"] is not None:
-            request["quality"] = meta["quality"]
+        quality = meta["quality"] or cfg.get("quality")
+        if quality:
+            request["quality"] = quality
+        fields = _gateway_fields(cfg)
+        # CPA accepts JSON edits for mixed references. Native OpenAI uses multipart.
+        json_edit = bool(base_url) and str(cfg.get("provider") or "").strip() == "cliproxyapi" and any(
+            ref.lower().startswith(("http://", "https://", "data:")) for ref in sources
+        )
         if is_edit:
             try:
-                files = [_named_bytes_io(ref) for ref in sources]
+                if json_edit:
+                    fields["images"] = [{"image_url": _image_data_url(ref)} for ref in sources]
+                else:
+                    files = [_named_bytes_io(ref) for ref in sources]
+                    request["image"] = files if len(files) > 1 else files[0]
             except Exception as exc:
                 return fail(f"Could not load source image for editing: {exc}", "io_error")
-            request["image"] = files if len(files) > 1 else files[0]
-        verb, call = ("edit", client.images.edit) if is_edit else ("generation", client.images.generate)
+        verb = "edit" if is_edit else "generation"
         try:
-            response = call(**request)
+            if json_edit:
+                response = client.post("/images/edits", cast_to=openai.types.ImagesResponse, body={**request, **fields})
+            else:
+                call = client.images.edit if is_edit else client.images.generate
+                if fields:
+                    request["extra_body"] = fields
+                response = call(**request)
         except Exception as exc:
             logger.debug("OpenAI image %s failed", verb, exc_info=True)
             return fail(f"OpenAI image {'editing' if is_edit else 'generation'} failed: {exc}", "api_error")
@@ -207,7 +253,7 @@ class OpenAIImageGenProvider(StaticImageGenProvider):
             model=tier_id, prompt=prompt, aspect=aspect, log=logger)
         if err:
             return err
-        extra: dict[str, Any] = {"size": size, "quality": meta["quality"]}
+        extra: dict[str, Any] = {"size": size, "quality": quality}
         if getattr(first, "revised_prompt", None):
             extra["revised_prompt"] = first.revised_prompt
         return success_response(
