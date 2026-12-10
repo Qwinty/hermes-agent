@@ -300,7 +300,8 @@ def _render_emphasis(tokens: list, stash, escape) -> str:
 # title ("[Title](Title)") or Hermes' desktop-only "@session:" reference is shown as raw syntax.
 _RENDERABLE_LINK_TARGET_RE = re.compile(
     r'(?i)^(?:[a-z][a-z0-9+.-]*:[^\s@]\S*|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/?#:]\S*)?)$')
-_MD_LINK_RE = re.compile(r'\[([^\]]+)\]\(([^()]*(?:\([^()]*\)[^()]*)*)\)')
+# Citation labels such as [[1]](url) contain a balanced bracket pair.
+_MD_LINK_RE = re.compile(r'\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\(([^()]*(?:\([^()]*\)[^()]*)*)\)')
 
 
 def link_target_renders(target: str) -> bool:

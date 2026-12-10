@@ -77,6 +77,21 @@ class TestRichMessageTableProtection:
         assert "  \n" not in md
         assert md == content
 
+    @pytest.mark.parametrize("separator", ["\n", "\n\n", "\n \t\n"])
+    def test_table_after_prose_has_a_blank_line(self, adapter, separator):
+        table = "| A | B |\n|---|---|\n| 1 | 2 |"
+        md = adapter._rich_message_payload(f"Text{separator}{table}")["markdown"]
+
+        expected_separator = "\n\n" if separator == "\n" else separator
+        assert md == f"Text{expected_separator}{table}"
+        assert [token.type for token in MarkdownIt().enable("table").parse(md)].count("table_open") == 1
+
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_table_inside_fenced_code_stays_literal(self, adapter, fence):
+        content = f"{fence}\nLiteral\n| A | B |\n|---|---|\n| 1 | 2 |\n{fence}"
+
+        assert adapter._rich_message_payload(content)["markdown"] == content
+
 
 class TestRichOrderedListAfterProse:
     """CommonMark lets an ordered list interrupt a paragraph only when it starts at 1, so
