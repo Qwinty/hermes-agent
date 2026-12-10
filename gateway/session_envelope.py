@@ -14,6 +14,8 @@ import logging
 import os
 
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.run_telegram_guest import (
+    restore_telegram_guest_native_event, restore_telegram_guest_native_source, telegram_guest_native_snapshot)
 from gateway.session import SessionSource
 from gateway.session_ingress_media import capture_native_media, restore_native_media
 from persistence.core.errors import AuthorityRefusal
@@ -293,6 +295,8 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
         envelope['event']['inherit_channel_pin'] = True
     if metadata := _native_metadata(event):
         envelope['event']['metadata'] = metadata
+    if guest := telegram_guest_native_snapshot(event):
+        envelope['telegram_guest'] = guest
     # COMMAND that passed admission is path text (``/Users/x is broken``): replay it as text.
     if event.message_type not in (MessageType.TEXT, MessageType.COMMAND):
         envelope['message_type'] = event.message_type.value
@@ -336,6 +340,7 @@ def restore_native_source(payload, runner=None):
         runner = runner or callback_runner()
         if runner is not None:
             restore_provenance(runner, source, envelope['provenance'])
+    restore_telegram_guest_native_source(source, envelope.get('telegram_guest'))
     return source
 
 
@@ -353,6 +358,7 @@ def restore_native(payload, runner=None):
                         **deepcopy(envelope['event']))
     from gateway.session_moa_turn import restore_moa_turn
     restore_moa_turn(envelope, event)
+    restore_telegram_guest_native_event(event, envelope.get('telegram_guest'))
     if 'webhook_delivery' in envelope:
         # Only the validated target names the committed destination carries, never its extras.
         event.set_webhook_delivery_platforms((envelope.get('webhook_delivery') or {}).get('deliver'))

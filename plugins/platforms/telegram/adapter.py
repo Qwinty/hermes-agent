@@ -234,6 +234,8 @@ from plugins.platforms.telegram.telegram_group_observe import apply_group_observ
 from plugins.platforms.telegram.telegram_picker_labels import model_button_labels
 from plugins.platforms.telegram.telegram_topic_routing import TelegramTopicRoutingMixin
 from plugins.platforms.telegram.telegram_vault_code import TelegramVaultCodeMixin
+from plugins.platforms.telegram.telegram_image_compress import TelegramImageCompressMixin
+from plugins.platforms.telegram.telegram_guest import TelegramGuestMixin, guest_routed
 from utils import env_float, env_int
 
 # Max seconds a send/edit may sleep inline on a flood-control RetryAfter; longer penalties fail
@@ -409,7 +411,7 @@ class _PollingStallError(RuntimeError):
     """
 
 
-class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramReplacementMixin, TelegramTopicRoutingMixin, TelegramPendingProbeMixin, TelegramMediaFloodMixin, TelegramSendPathRecoveryMixin, TelegramVaultCodeMixin, TelegramFloodCooldownMixin, BasePlatformAdapter):
+class TelegramAdapter(TelegramGuestMixin, TelegramContactMixin, TelegramHeldInboundMixin, TelegramReplacementMixin, TelegramTopicRoutingMixin, TelegramPendingProbeMixin, TelegramMediaFloodMixin, TelegramSendPathRecoveryMixin, TelegramVaultCodeMixin, TelegramFloodCooldownMixin, TelegramImageCompressMixin, BasePlatformAdapter):
     """Telegram bot adapter: users/groups, MarkdownV2 replies, forum topics, media."""
 
     # Bound for the per-(chat_id, status_key) status-message cache; FIFO half-trim on overflow.
@@ -432,13 +434,6 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     # delivery ledger until next boot, so wait briefly for _bot (or a replacement adapter) instead.
     _RECONNECT_WAIT_SECONDS = 15.0
     _RECONNECT_POLL_INTERVAL = 0.5
-
-    # Large-image compression for Telegram photo sends. Behind an HTTP proxy the PTB
-    # media_write_timeout is easily exceeded by raw PNGs > 1-2MB; pre-compressing to
-    # progressive JPEG keeps the upload well under the timeout and reduces bandwidth.
-    _IMG_JPEG_QUALITY = 85
-    _IMG_MAX_DIMENSION = 1600  # above this, resize before JPEG
-    _IMG_COMPRESS_THRESHOLD_BYTES = 1_048_576  # 1MB
 
     # edit_message applies MarkdownV2 only on finalize=True; without this flag stream_consumer skips
     # the final edit when raw text is unchanged (#25710).
@@ -486,6 +481,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.TELEGRAM)
+        self._init_telegram_guest()
         extra = self.config.extra
         self._app: Optional[Application] = None
         self._seen_update_ids: dict = {}
@@ -1661,7 +1657,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             # helper and abandon the partial updater (caller rebuilds).
             await _await_with_thread_deadline(
                 app.updater.start_polling(
-                    allowed_updates=Update.ALL_TYPES, drop_pending_updates=drop_pending_updates, error_callback=_generation_error_callback),
+                    allowed_updates=self._allowed_update_types(), drop_pending_updates=drop_pending_updates, error_callback=_generation_error_callback),
                 timeout=_UPDATER_START_TIMEOUT,
                 on_abandon=((lambda app=app: _shutdown_abandoned_app(app)) if abandon_app_on_timeout else None))
         finally:
@@ -2715,6 +2711,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         """Register every PTB handler on ``app`` (initial connect and the transient-init rebuild)."""
         table = getattr(app, "handlers", None)
         prior = {id(h) for hs in table.values() for h in hs} if isinstance(table, dict) else set()
+        app.add_handler(self._guest_update_handler(), group=0)  # first: PTB maps guest updates onto effective_message
         app.add_handler(TelegramMessageHandler((filters.TEXT | rich_message_filter(filters)) & ~filters.COMMAND, self._handle_text_message))
         app.add_handler(TelegramMessageHandler(filters.COMMAND, self._handle_command))
         app.add_handler(TelegramMessageHandler(filters.LOCATION | getattr(filters, "VENUE", filters.LOCATION), self._handle_location_message))
@@ -2889,7 +2886,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         webhook_path = urlparse(webhook_url).path or "/telegram"
         await self._app.updater.start_webhook(
             listen=webhook_host, port=webhook_port, url_path=webhook_path, webhook_url=webhook_url,
-            secret_token=webhook_secret, allowed_updates=Update.ALL_TYPES,
+            secret_token=webhook_secret, allowed_updates=self._allowed_update_types(),
             drop_pending_updates=self._cold_boot_drop_pending(is_reconnect=is_reconnect),
             bootstrap_retries=1,  # one transient delete/set failure must not leave the webhook unset
        )
@@ -3370,6 +3367,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             tracked.add(task)
             task.add_done_callback(tracked.discard)
 
+    @guest_routed
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Send a message to a Telegram chat."""
@@ -3503,6 +3501,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 return self._with_partial_send(
                     classified, list(undelivered)[len(delivered) - prior:], delivered, tail_certain=classified.retryable)
 
+    @guest_routed
     async def send_or_update_status(
         self, chat_id: str, status_key: str, content: str, *, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Send or edit the status bubble owned by ``(chat_id, status_key)``."""
@@ -3539,6 +3538,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             # The finalized text is what the user sees and quotes: keep it resolvable (#147287).
             await self._record_sent_text(chat_id, message_id, quotable_text(content))
 
+    @guest_routed
     async def edit_message(
         self, chat_id: str, message_id: str, content: str, *, finalize: bool = False, metadata: Optional[dict[str, Any]] = None,
    ) -> SendResult:
@@ -3726,6 +3726,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         from plugins.platforms.telegram.telegram_overflow_edit import edit_overflow_split
         return await edit_overflow_split(self, chat_id, message_id, content, finalize=finalize, metadata=metadata)
 
+    @guest_routed
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         """Delete a bot-posted message (Bot API allows it within 48h); failures are non-fatal (False).
         Used by the stream consumer's fresh-final cleanup (openclaw/openclaw#72038); waits out the chat's flood window."""
@@ -4637,126 +4638,6 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 "Bind-mount a host directory and emit the host-visible path in MEDIA: for gateway file delivery.)")
         return error
 
-    @staticmethod
-    def _sniff_raster_format(image_path: str) -> Optional[str]:
-        """Identify convertible raster formats by magic bytes.
-
-        Replacement for stdlib ``imghdr`` (removed in Python 3.13). Returns
-        one of ``png``/``gif``/``webp``/``bmp``/``tiff`` or None.
-        """
-        try:
-            with open(image_path, "rb") as fh:
-                head = fh.read(16)
-        except OSError:
-            return None
-        if head.startswith(b"\x89PNG\r\n\x1a\n"):
-            return "png"
-        if head.startswith((b"GIF87a", b"GIF89a")):
-            # GIFs are excluded: converting flattens animations to one frame.
-            return None
-        if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
-            return "webp"
-        if head.startswith(b"BM"):
-            return "bmp"
-        if head.startswith((b"II*\x00", b"MM\x00*")):
-            return "tiff"
-        return None
-
-    def _compress_image_to_jpeg(self, image_path: str) -> Optional[str]:
-        """Pre-compress a large image to progressive JPEG before upload.
-
-        Behind an HTTP proxy (e.g. tgapi.indevs.in) the PTB
-        media_write_timeout (~20s) is easily exceeded by raw PNGs > 1-2MB.
-        A progressive JPEG at ~85% quality keeps the upload well under the
-        timeout while remaining visually equivalent for photos / info-graphics.
-
-        Returns the path to a temporary JPEG, or None when the original can be
-        used as-is (already small / already JPEG / Pillow not available). The
-        caller is responsible for cleaning up the returned temp file.
-        """
-        import tempfile
-
-        try:
-            file_size = os.path.getsize(image_path)
-        except OSError:
-            return None
-
-        ext = os.path.splitext(image_path)[1].lower()
-
-        # Already JPEG — no gain in converting back
-        if ext in (".jpg", ".jpeg"):
-            return None
-
-        # Skip tiny files; conversion cost > upload benefit
-        if file_size < self._IMG_COMPRESS_THRESHOLD_BYTES:
-            return None
-
-        # Only convert raster image formats (png, gif, webp, bmp, tiff).
-        # Magic-byte sniff instead of the stdlib imghdr module, which was
-        # removed in Python 3.13.
-        if self._sniff_raster_format(image_path) is None:
-            return None
-
-        try:
-            from PIL import Image
-        except Exception:
-            # Pillow missing: fall back to uploading the original (may timeout)
-            logger.warning("[%s] Pillow not available for image compression", self.name)
-            return None
-
-        try:
-            # Close the source handle before returning: convert()/resize() produce new images, so
-            # the original file object would otherwise stay open until garbage collection.
-            with Image.open(image_path) as src:
-                if src.mode in ("RGBA", "LA", "P"):
-                    # Alpha-capable modes: composite onto a white background so
-                    # transparency doesn't render as black in the JPEG.
-                    background = Image.new("RGB", src.size, (255, 255, 255))
-                    layer = src.convert("RGBA") if src.mode == "P" else src
-                    if layer.mode in ("RGBA", "LA"):
-                        background.paste(layer, mask=layer.split()[-1])
-                    else:
-                        background.paste(layer)
-                    img = background
-                else:
-                    img = src.convert("RGB")
-
-            max_w, max_h = img.size
-            max_dim = max(max_w, max_h)
-            if max_dim > self._IMG_MAX_DIMENSION:
-                scale = self._IMG_MAX_DIMENSION / max_dim
-                img = img.resize((int(max_w * scale), int(max_h * scale)), Image.LANCZOS)
-
-            fd, tmp = tempfile.mkstemp(
-                suffix=".jpg",
-                prefix="tg_compress_",
-            )
-            os.close(fd)
-
-            img.save(
-                tmp,
-                "JPEG",
-                quality=self._IMG_JPEG_QUALITY,
-                progressive=True,
-                optimize=True,
-            )
-            logger.info(
-                "[%s] Pre-compressed %s (%.1fKB → %s %.1fKB) for Telegram upload",
-                self.name,
-                image_path,
-                file_size / 1024,
-                tmp,
-                os.path.getsize(tmp) / 1024,
-            )
-            return tmp
-        except Exception as e:
-            logger.warning(
-                "[%s] Image compression failed, uploading original: %s",
-                self.name,
-                e,
-            )
-            return None
-
     def _telegram_media_too_large_note(self, label: str, file_size: Any, max_bytes: int) -> str:
         limit_mb = max(1, max_bytes // (1024 * 1024))
         try:
@@ -4830,6 +4711,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 raise
         raise _last_parse_error or RuntimeError("Telegram send_voice failed for all caption variants")
 
+    @guest_routed
     async def send_voice(
         self, chat_id: str, audio_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None, **kwargs) -> SendResult:
@@ -4889,6 +4771,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 with contextlib.suppress(OSError):
                     os.unlink(_transcoded_voice_path)
 
+    @guest_routed
     async def send_multiple_images(
         self, chat_id: str, images: list[tuple], metadata: Optional[dict[str, Any]] = None, human_delay: float = 0.0) -> SendResult:
         """Send images as Telegram albums (``telegram_album.send_photo_album``). Animated GIFs can't join a
@@ -4912,6 +4795,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                               raw_response={"ambiguous": True} if ambiguous else None)
         return await send_photo_album(self, chat_id, photos, metadata, human_delay, delivered=delivered, ambiguous=ambiguous)
 
+    @guest_routed
     async def send_image_file(
         self, chat_id: str, image_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None, **kwargs) -> SendResult:
@@ -4956,6 +4840,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         logger.warning("[%s] Failed to send %s: %s", self.name, media_key, _redact_telegram_error_text(e))
         return await fallback
 
+    @guest_routed
     async def send_document(
         self, chat_id: str, file_path: str, caption: Optional[str] = None, file_name: Optional[str] = None,
         reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None, **kwargs) -> SendResult:
@@ -4968,6 +4853,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                     TelegramAdapter, self,
                 ).send_document(chat_id, file_path, caption, file_name, reply_to, metadata=metadata)))
 
+    @guest_routed
     async def send_video(
         self, chat_id: str, video_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None, **kwargs) -> SendResult:
@@ -5002,6 +4888,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 with contextlib.suppress(OSError):
                     os.remove(thumb_path)
 
+    @guest_routed
     async def send_image(
         self, chat_id: str, image_url: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
@@ -5040,6 +4927,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 logger.error("[%s] File upload send_photo also failed: %s", self.name, e2, exc_info=True)
                 return await super().send_image(chat_id, image_url, caption, reply_to, metadata=metadata)
 
+    @guest_routed
     async def send_animation(
         self, chat_id: str, animation_url: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
@@ -5139,6 +5027,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         slot_until[str(normalize_telegram_chat_id(chat_id))] = (
             asyncio.get_running_loop().time() + max(0.0, budget))
 
+    @guest_routed
     async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
         """Send typing indicator.
 
@@ -5172,6 +5061,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 self._record_typing_cooldown(chat_id, e)
             logger.debug("[%s] Failed to send Telegram typing indicator: %s", self.name, _redact_telegram_error_text(e), exc_info=True)
 
+    @guest_routed
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         """Get information about a Telegram chat."""
         if not self._bot:
@@ -6502,6 +6392,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             return False
         return str(configured).lower() not in {"false", "0", "no"}
 
+    @guest_routed
     async def _set_reaction(self, chat_id: str, message_id: str, emoji: Optional[str]) -> bool:
         """Set a single emoji reaction (``None`` clears all bot-set reactions, the documented Bot API way)."""
         if not self._bot:
@@ -6641,7 +6532,8 @@ def _apply_yaml_config(yaml_cfg: dict, telegram_cfg: dict) -> dict | None:
     _bridge_gate(
         "group_allowed_chats", "TELEGRAM_GROUP_ALLOWED_CHATS",
         telegram_cfg.get("group_allowed_chats") or _telegram_extra.get("group_allowed_chats"))
-    for _key in ("guest_mode", "disable_link_previews", "observe_unmentioned_group_messages", "free_response_topics"):
+    for _key in ("guest_mode", "disable_link_previews", "observe_unmentioned_group_messages", "free_response_topics",
+                 "guest_mode_private_context", "guest_private_context", "guest_mode_thinking_text", "guest_mode_thinking_emoji_id", "rich_messages"):
         if _key in telegram_cfg:
             extras.setdefault(_key, telegram_cfg[_key])
     # Pass through telegram-specific extra keys but EXCLUDE generic shared-config keys: _merge_platform_map

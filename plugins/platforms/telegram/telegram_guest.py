@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
+import inspect
 import html as _html
 import json
 import logging
@@ -16,7 +18,9 @@ from typing import Any, Optional
 from gateway.authz_mixin import _coerce_allow_set
 from gateway.platforms.base import MessageEvent, MessageType, SendResult, cache_media_bytes_async, utf16_len
 from .telegram_entities import expand_link_entities
-from .telegram_guest_media import edit_guest_media_text, guest_context_card, guest_media_state, remember_guest_text
+from .telegram_guest_media import (
+    edit_guest_media_text, guest_context_card, guest_media_state, remember_guest_text, send_guest_file, send_guest_image_file,
+    send_guest_images)
 from .telegram_intake import GUEST_UPDATE_TYPE, guest_payload_from_update
 from .telegram_live_gates import refresh_telegram_gates
 from .telegram_media_fetch import fetch_telegram_file, local_root
@@ -56,6 +60,21 @@ class TelegramGuestMixin:
         if GUEST_UPDATE_TYPE not in {str(item) for item in updates}:
             updates.append(GUEST_UPDATE_TYPE)
         return updates
+
+    def _guest_update_handler(self) -> Any:
+        """Group-0 handler that claims only guest updates (PTB maps them onto ``effective_message``)."""
+        from .adapter import TypeHandler, Update
+
+        class GuestUpdateHandler(TypeHandler):
+            def check_update(self, update: object) -> bool:
+                return bool(super().check_update(update)) and guest_payload_from_update(update) is not None
+        return GuestUpdateHandler(Update, self._handle_guest_update)
+
+    def guest_footer_text(self, chat_id: str, footer: str) -> str:
+        """A footer-only send would replace the one inline bubble: keep its final text above the footer."""
+        query_id = self._guest_query_id_from_chat_id(chat_id)
+        text = guest_media_state(self, query_id).text if query_id else ""
+        return f"{text}\n\n{footer}" if text else footer
 
     @classmethod
     def _guest_query_id_from_chat_id(cls, chat_id: str) -> Optional[str]:
@@ -577,3 +596,59 @@ def _guest_media_source(message: Any) -> tuple:
     if doc := getattr(message, "document", None):
         return doc, getattr(doc, "file_name", None) or "", (getattr(doc, "mime_type", None) or "").lower(), None
     return None, "", "", None
+
+
+async def _guest_noop(_adapter: Any, _query_id: str, _args: dict) -> None:
+    return None
+
+
+async def _guest_refused(_adapter: Any, _query_id: str, _args: dict) -> bool:
+    return False
+
+
+async def _guest_chat_info(_adapter: Any, _query_id: str, _args: dict) -> dict[str, Any]:
+    return {"name": "Telegram guest", "type": "dm"}
+
+
+def _guest_send(adapter: Any, query_id: str, args: dict) -> Any:
+    meta = args["metadata"] or {}
+    return adapter._send_guest_text(query_id, args["content"], interim=bool(meta.get("expect_edits") or meta.get("_interim_send")))
+
+
+# Send-family method name -> guest delivery, called with the method's bound arguments by name.
+_GUEST_ROUTES = {
+    "send": _guest_send,
+    "send_or_update_status": lambda a, q, args: a._send_guest_text(q, args["content"], interim=True),
+    "edit_message": lambda a, q, args: a._edit_guest_inline_message(
+        str(args["message_id"]), args["content"], finalize=args["finalize"]),
+    "send_voice": lambda a, q, args: send_guest_file(a, q, args["audio_path"], caption=args["caption"]),
+    "send_multiple_images": lambda a, q, args: send_guest_images(a, q, args["images"]),
+    "send_image_file": lambda a, q, args: send_guest_image_file(a, q, args["image_path"], caption=args["caption"]),
+    "send_document": lambda a, q, args: send_guest_file(
+        a, q, args["file_path"], caption=args["caption"], name=args["file_name"]),
+    "send_video": lambda a, q, args: send_guest_file(a, q, args["video_path"], caption=args["caption"], kind="video"),
+    "send_image": lambda a, q, args: send_guest_images(a, q, [(args["image_url"], args["caption"])]),
+    "send_animation": lambda a, q, args: a.send_image(
+        f"{_TELEGRAM_GUEST_CHAT_PREFIX}{q}", args["animation_url"], args["caption"], args["reply_to"], args["metadata"]),
+    "send_typing": _guest_noop,
+    "_set_reaction": _guest_refused,
+    "delete_message": _guest_refused,
+    "get_chat_info": _guest_chat_info,
+}
+
+
+def guest_routed(method: Any) -> Any:
+    """Deliver a send-family call addressed to ``guest:<query>`` through the query's one inline bubble.
+
+    A guest chat id is opaque: it has no Bot API chat behind it, so it must never reach the normal path."""
+    route, signature = _GUEST_ROUTES[method.__name__], inspect.signature(method)
+
+    @functools.wraps(method)
+    async def routed(self: Any, *args: Any, **kwargs: Any) -> Any:
+        bound = signature.bind(self, *args, **kwargs)
+        query_id = self._guest_query_id_from_chat_id(bound.arguments["chat_id"])
+        if query_id is None:
+            return await method(self, *args, **kwargs)
+        bound.apply_defaults()
+        return await route(self, query_id, bound.arguments)
+    return routed

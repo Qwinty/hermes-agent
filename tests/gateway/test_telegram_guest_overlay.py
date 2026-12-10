@@ -19,14 +19,11 @@ from gateway.run_telegram_guest import (
 )
 from gateway.session import SessionEntry, SessionSource, build_session_key
 from plugins.platforms.telegram.adapter import TelegramAdapter
-from plugins.platforms.telegram.telegram_guest import TelegramGuestMixin
 from plugins.platforms.telegram.telegram_intake import effective_update_message
 
 
-class GuestAdapter(TelegramGuestMixin, TelegramAdapter):
-    def __init__(self, **extra):
-        super().__init__(PlatformConfig(enabled=True, extra={"guest_mode": True, **extra}))
-        self._init_telegram_guest()
+def GuestAdapter(**extra):
+    return TelegramAdapter(PlatformConfig(enabled=True, extra={"guest_mode": True, **extra}))
 
 
 def raw_summon(query="summon-a", *, user=101, chat=-1001, message_id=1, **fields):
@@ -51,7 +48,7 @@ def test_ptb_native_and_raw_guest_updates_never_enter_normal_intake():
     assert effective_update_message(guest) is None
     assert effective_update_message(raw_update()) is None
     assert effective_update_message(normal) is normal.message
-    assert GuestAdapter._allowed_update_types().count("guest_message") == 1
+    assert TelegramAdapter._allowed_update_types().count("guest_message") == 1
 
 
 @pytest.mark.asyncio

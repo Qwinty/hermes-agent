@@ -38,6 +38,7 @@ from gateway.session import (
 )
 from gateway.session_transcript import TranscriptReadError
 from gateway.run_turn_bubble_cleanup import register_bubble_cleanup, settle_turn_senders
+from gateway.run_telegram_guest import guest_turn_toolsets, is_telegram_guest_source
 from gateway.turn_context import TurnContext
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
 from hermes_constants import get_hermes_home_override
@@ -77,7 +78,6 @@ def _tool_call_logger() -> logging.Logger:
             tool_logger.propagate = False
             tool_logger.addHandler(handler)
     return tool_logger
-
 
 
 def _unexpected_silence_reply() -> str:
@@ -403,10 +403,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     def _resolve_turn_toolsets(self, user_config: dict, source: SessionSource, platform_key: str):
         """``(enabled_toolsets, disabled_toolsets)`` for an agent run on ``source``."""
         from agent.skill_utils import parse_config_string_list
-        enabled = self._resolve_enabled_toolsets_for_source(user_config, source, platform_key)
         disabled = parse_config_string_list((user_config.get("agent") or {}).get("disabled_toolsets")) or None
-        return enabled, disabled
-
+        return guest_turn_toolsets(self, user_config, source, platform_key, disabled)
 
     def _mcp_reload_refresh_cached_agents(self, multiplex: bool, profile, *, notice: str | None = None) -> None:
         """Refresh cached agents so existing sessions see new MCP tools on their next turn without
@@ -537,7 +535,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Some Matrix clients render the cursor as tofu: stream text, no cursor.
         if source.platform == Platform.MATRIX:
             _effective_cursor = ""
-        # Fresh-final applies to Telegram only (others edit in place cheaply).
         # Fresh-final applies to Telegram only — other platforms either edit in place cheaply (Discord,
         # Slack) or don't have the timestamp-on-edit / edit-timestamp-stays-stale problem. (Ported from
         # openclaw/openclaw#72038.)
@@ -548,7 +545,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         _consumer_cfg = StreamConsumerConfig(
             edit_interval=scfg.edit_interval, buffer_threshold=scfg.buffer_threshold,
             cursor=_effective_cursor,
-            fresh_final_after_seconds=_fresh_final_secs, transport=scfg.transport or "edit",
+            # A guest reply is one inline bubble: it can only be edited in place, never re-sent fresh.
+            fresh_final_after_seconds=0.0 if is_telegram_guest_source(source) else _fresh_final_secs,
+            transport="edit" if is_telegram_guest_source(source) else scfg.transport or "edit",
             chat_type=getattr(source, "chat_type", "") or "",
         )
         return _consumer_cfg, _pause_typing_before_finalize
@@ -1142,8 +1141,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         agent.interrupt(pending_text)
         _interrupt_detected.set()
         # Abort streaming TTS on barge-in.
-        # See #60671.
-        # See #60671.
         # See #60671.
         # Finalize the streaming-TTS consumer (#60671). finish() is called from the outer event-loop thread
         # (not the executor worker) so early returns from run_sync are also finalised.  wait_complete()

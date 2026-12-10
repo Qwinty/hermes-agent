@@ -19,6 +19,7 @@ from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent
+from gateway.run_telegram_guest import telegram_guest_route
 from gateway.session import (
     SessionSource, _session_key_namespace, build_channel_continuity_note,
     build_session_context,
@@ -319,6 +320,9 @@ class GatewayTurnPrepareMixin:
             self._pre_agent_fallback_notice = notice
 
         model, runtime_kwargs = _resolve_channel_runtime(self, source, model, runtime_kwargs)
+        model, runtime_kwargs = telegram_guest_route(
+            self, source=source, override=override, user_config=user_config, model=model, runtime_kwargs=runtime_kwargs,
+            record_notice=record_notice)
 
         if override and skey:
             model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs)

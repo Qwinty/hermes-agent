@@ -40,6 +40,31 @@ def telegram_guest_native_snapshot(event) -> dict | None:
     }
 
 
+def guest_turn_toolsets(runner, user_config: dict, source, platform_key: str, disabled):
+    """``(enabled, disabled)`` toolsets: a guest turn uses ``guest_mode_toolsets`` minus owner-private ones."""
+    if not is_telegram_guest_source(source):
+        return runner._resolve_enabled_toolsets_for_source(user_config, source, platform_key), disabled
+    return (runner._resolve_telegram_guest_toolsets(user_config, source),
+            runner._telegram_guest_disabled_toolsets(source, disabled))
+
+
+def telegram_guest_route(runner, *, source, override, user_config, model: str, runtime_kwargs: dict,
+                         record_notice: bool) -> tuple[str, dict]:
+    """Guest turns without a session ``/model`` run on ``telegram.guest_mode_model`` when configured."""
+    if override or not is_telegram_guest_source(source):
+        return model, runtime_kwargs
+    guest_model, guest_runtime = runner._apply_telegram_guest_mode_model_override(
+        user_config=user_config, model=model, runtime_kwargs=runtime_kwargs)
+    if guest_runtime is not runtime_kwargs and record_notice:
+        runner._pre_agent_fallback_notice = None  # the guest route replaced the default it fell back from
+    return guest_model, guest_runtime
+
+
+def guest_footer_text(adapter, source, footer: str) -> str:
+    """Footer send for a streamed turn: a guest reply keeps its final text in the same inline bubble."""
+    return adapter.guest_footer_text(source.chat_id, footer) if is_telegram_guest_source(source) else footer
+
+
 def restore_telegram_guest_native_source(source, snapshot: dict | None) -> None:
     if snapshot is not None:
         source.restore_telegram_guest_lane(snapshot["lane"])

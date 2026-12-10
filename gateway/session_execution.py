@@ -18,6 +18,7 @@ from agent.replay_cleanup import strip_stale_dangerous_confirmations
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
+from gateway.run_telegram_guest import is_telegram_guest_source
 from gateway.session_api_turn import api_runtime_locked
 from gateway.turn_context import TurnContext
 from gateway.user_device_bridge import turn_device
@@ -156,6 +157,11 @@ class GatewaySessionAgentMixin:
             inline_fallback=True, session_key=self._ctx.session_key,
         )
 
+    def _guest_restricted(self) -> bool:
+        """A Telegram guest turn without the owner's private-context grant: no memory, no context files."""
+        src = self._ctx.source
+        return is_telegram_guest_source(src) and not self._runner._telegram_guest_private_context_enabled(src)
+
     def _build_fresh_agent(self, turn_route, platform_key, combined_ephemeral, max_iterations,
                            reasoning_config, pr, skip_context_files):
         from gateway.run import _checkpoint_agent_kwargs
@@ -188,7 +194,7 @@ class GatewaySessionAgentMixin:
             skip_context_files=skip_context_files,
             # Keep the persona even with minimal context: soul identity is one small file.
             load_soul_identity=not bool(policy and policy.ignore_rules),
-            skip_memory=bool(policy and policy.ignore_rules),
+            skip_memory=bool(policy and policy.ignore_rules) or self._guest_restricted(),
             pass_session_id=bool(policy and policy.pass_session_id),
             # A local session's frozen budget (`--run-budget` / its profile's agent.run_budget_seconds);
             # None leaves the agent reading the owner's config, as before.
@@ -206,13 +212,16 @@ class GatewaySessionAgentMixin:
         hits) or build a fresh one. Returns (agent, reused_cached_agent)."""
         ctx = self._ctx
         runner = self._runner
-        skip_context_files = self._skip_context_files(platform_key)
+        guest_restricted = self._guest_restricted()
+        skip_context_files = self._skip_context_files(platform_key) or guest_restricted
         # The session's user computer (gateway/user_device_bridge.py): its tools and prompt block are
         # built into the agent, so turning it on/off or another device attaching rebuilds it.
         device = turn_device(self)
         cache_keys = runner._extract_cache_busting_config(ctx.user_config)
         if device:
             cache_keys = {**cache_keys, "user_device.fingerprint": device_fingerprint(device)}
+        if guest_restricted:
+            cache_keys = {**cache_keys, "telegram_guest.restricted": True}
         sig = runner._agent_config_signature(
             turn_route["model"], turn_route["runtime"], ctx.enabled_toolsets, combined_ephemeral,
             cache_keys=cache_keys,
