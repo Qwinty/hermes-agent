@@ -28,7 +28,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional
 
+from gateway.session_context import bound_session_env
 from hermes_constants import get_hermes_home
+from tools import skill_manager_tool
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -115,7 +117,6 @@ def _allowed_for_session(subsystem: str) -> bool:
     if capture is None or current_origin() != "foreground":
         return False
     scope = capture[0]
-    from gateway.session_context import bound_session_env
     session_id = bound_session_env("HERMES_SESSION_ID") or scope.session_id
     return (session_id == scope.session_id
             and (get_hermes_home(), scope, subsystem) in _session_grants)
@@ -364,8 +365,7 @@ def _staged_base(name: str, target_label: str, staged: Optional[dict[str, dict[s
     skill_dir = _find_skill_path(name)
     if not skill_dir:
         return ""
-    from tools.skill_manager_tool import _resolve_supporting_file
-    path, error = _resolve_supporting_file(skill_dir, target_label)
+    path, error = skill_manager_tool._resolve_supporting_file(skill_dir, target_label)
     if error is None:
         with suppress(OSError, UnicodeError):
             return path.read_text(encoding="utf-8-sig")
@@ -393,8 +393,7 @@ def skill_pending_diff(
 
     # patch/write_file target a file inside the skill; edit always targets SKILL.md.
     target_label = "SKILL.md" if action == "edit" else (payload.get("file_path") or "SKILL.md")
-    from tools.skill_manager_tool import _validate_file_path
-    if path_error := _validate_file_path(target_label):
+    if path_error := skill_manager_tool._validate_file_path(target_label):
         return f"(write would fail: {path_error})"
     current = _staged_base(name, target_label, staged)
 
