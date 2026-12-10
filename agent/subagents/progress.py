@@ -125,7 +125,7 @@ _EVENT_HANDLERS: dict[Any, Optional[str]] = {
     "subagent.text": "_on_text",
     DelegateEvent.TASK_THINKING: "_on_thinking",
     DelegateEvent.TASK_PROGRESS: "_on_progress",
-    DelegateEvent.TASK_TOOL_COMPLETED: None,
+    DelegateEvent.TASK_TOOL_COMPLETED: "_on_tool_completed",
 }
 
 def _normalize_event(event_type: Any) -> Any:
@@ -318,6 +318,24 @@ def _short(text: str, n: int) -> str:
     return (text[:n] + "...") if len(text) > n else text
 
 
+def reasoning_effort_label(config: dict | None) -> str | None:
+    if not isinstance(config, dict):
+        return None
+    return "none" if config.get("enabled") is False else config.get("effort")
+
+
+def child_route_metadata(child: Any) -> dict[str, Any]:
+    """Display fields only, from the resolved child and the backend's public route report."""
+    route = getattr(child, "_delegate_route", None) or {}
+    return {
+        key: value for key, value in {
+            "model": getattr(child, "model", None),
+            "reasoning_effort": reasoning_effort_label(getattr(child, "reasoning_config", None)),
+            "route_label": route.get("label"),
+        }.items() if isinstance(value, str) and value
+    }
+
+
 class _ChildProgressRelay:
     """Callable relaying one child's events to the parent display. CLI: prints tree-view lines above the parent's
     delegation spinner. Gateway: batches tool names (``_BATCH_SIZE``) and relays to the parent's progress callback,
@@ -359,6 +377,11 @@ class _ChildProgressRelay:
         for src, dst in (("session_id", "child_session_id"), ("delegation_id", "delegation_id")):
             if self.session_ref.get(src):
                 kw[dst] = str(self.session_ref[src])
+        if child_ref := self.session_ref.get("_child_ref"):
+            if child := child_ref():
+                kw.update(child_route_metadata(child))
+                if unit := getattr(child, "_delegation_unit_id", None):
+                    kw["delegation_unit_id"] = unit
         kw["tool_count"] = self.tool_count
         return kw
 
@@ -366,7 +389,8 @@ class _ChildProgressRelay:
         if self.parent_cb:
             # kwargs override identity (e.g. status, duration_seconds).
             with _quiet("Parent callback failed: %s"):
-                self.parent_cb(event_type, tool_name, preview, args, **{**self._identity_kwargs(), **kwargs})
+                identity = kwargs if kwargs.get("subagent_id") else {**self._identity_kwargs(), **kwargs}
+                self.parent_cb(event_type, tool_name, preview, args, **identity)
 
     def _tree_line(self, text: str) -> None:
         """Print one tree-view line above the CLI spinner (no-op without a spinner)."""
@@ -443,12 +467,25 @@ class _ChildProgressRelay:
             short = _short(preview, 35) if preview else ""
             self._tree_line(f'{line}  "{short}"' if short else line)
         if self.parent_cb:
-            self._relay("subagent.tool", tool_name, preview, args)
+            call_id = {"tool_call_id": kwargs["tool_call_id"]} if kwargs.get("tool_call_id") else {}
+            self._relay("subagent.tool", tool_name, preview, args, **call_id)
             self.batch.append(tool_name or "")
             if len(self.batch) >= self._BATCH_SIZE:
                 self._flush()
 
+    def _on_tool_completed(self, tool_name, preview, args, kwargs):
+        self._relay("delegate.tool_completed", tool_name, tool_call_id=kwargs.get("tool_call_id"),
+                    is_error=kwargs.get("is_error", False))
+
     def __call__(self, event_type, tool_name: str | None = None, preview: str | None = None, args=None, **kwargs):
+        card_events = ("subagent.card_metadata", "subagent.card_terminal")
+        if kwargs.get("subagent_id") and event_type in ("subagent.tool", "delegate.tool_completed", *card_events):
+            # Forward an already-tagged grandchild event without re-counting it as the parent's own tool.
+            self._relay(event_type, tool_name, preview, args, **kwargs)
+            return
+        if event_type in card_events:
+            self._relay(event_type, **kwargs)
+            return
         key = _normalize_event(event_type)
         method = None if key is None else _EVENT_HANDLERS.get(key, "_on_tool_started")
         if method is not None:

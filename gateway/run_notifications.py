@@ -112,6 +112,36 @@ def _mark_internal_notification(text: str) -> str:
     return text + "\n\n" + INTERNAL_NOTIFICATION_FOOTER
 
 
+def _async_delegation_notice(events: list[dict]) -> str | None:
+    """Summarize only final results; interim task failures have their own notice path."""
+    from gateway.subagent_cards import format_duration
+
+    results = [child for event in events for child in (event.get("results") or [event])]
+    if not results:
+        return None
+    statuses = [r.get("status") or ("failed" if r.get("error") else "completed") for r in results]
+    stopped = sum(status in ("cancelled", "interrupted") for status in statuses)
+    failed = sum(status not in ("completed", "success", "cancelled", "interrupted") for status in statuses)
+    duration = ""
+    if len(events) == 1:
+        event = events[0]
+        seconds = event.get("total_duration_seconds")
+        duration = format_duration(seconds if seconds is not None else event.get("duration_seconds"))
+    if duration:
+        duration = f" · {duration}"
+    if len(results) == 1:
+        head = "Субагент завершился с ошибкой" if failed else (
+            "Субагент остановлен" if stopped else "Субагент закончил работу")
+    else:
+        head = f"Субагенты закончили работу ({len(results)})"
+        if failed:
+            head += f", с ошибкой: {failed}"
+        if stopped:
+            head += f", остановлено: {stopped}"
+    icon = "⚠️" if failed else "⏹" if stopped else "✅"
+    return f"{icon} {head}{duration}. Разбираю результат."
+
+
 def _held_reason(source, platform: str, multiplexed: bool) -> str:
     """Why a completion has no transport, naming what is actually missing: the saved receiving bot
     is down, or the route never saved one (a row older than the column), which no reconnect fixes."""
@@ -982,6 +1012,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     raise WakeNotAccepted(str(exc), reason=exc.reason) from exc
             else:
                 await admit_internal_event(adapter, synth_event)
+            if evt.get("type") == "async_delegation":
+                # Best-effort side effect of a NEW admission. Refusals and durable lost-ACK
+                # recovery must never emit a second receipt or interfere with wake settlement.
+                with _log_suppressed(logging.DEBUG, "Async delegation chat notice failed", exc_info=True):
+                    await self._send_async_delegation_notice(adapter, source, evt)
             return True
         except WakeNotAccepted as exc:
             # Permanent only on proof: a pin the authority's state shows gone (/new, #141562) or a
@@ -1002,6 +1037,23 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         except Exception as e:
             logger.error("Watch notification injection error: %s", e)
             return False
+
+    async def _send_async_delegation_notice(self, adapter, source, evt: dict) -> None:
+        from gateway.bot_peer_notices import automatic_notices_allowed
+        from gateway.run import _interim_metadata, _non_conversational_metadata
+        from gateway.subagent_cards import reconcile_delegation_cards
+
+        events = [event for event in (evt, *evt.get("_coalesced_delegations", ()))
+                  if not event.get("task_failure_notice")]
+        for event in events:
+            reconcile_delegation_cards(event)
+        if source.platform == Platform.LOCAL or not automatic_notices_allowed(source):
+            return
+        if text := _async_delegation_notice(events):
+            metadata = _non_conversational_metadata(self._thread_metadata_for_source(source), platform=source.platform)
+            if source.platform == Platform.TELEGRAM:
+                metadata = {**(metadata or {}), "telegram_strict_thread": True}
+            await adapter.send(source.chat_id, text, metadata=_interim_metadata(metadata))
 
     @staticmethod
     def _completion_delivery_identity(evt: dict) -> Optional[tuple[str, str, object]]:
@@ -1583,6 +1635,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             "response. If a result does not change the current conclusion, absorb it silently.]"
         )
         consolidated = "\n\n".join([header, *blocks])
+        primary_evt = dict(primary_evt, _coalesced_delegations=[event for event, _ in siblings])
         if getattr(self, 'session_authority', None) is not None:
             from gateway.session_automation import producer_identity
             from agent.completion_notices.rendering import completion_resumes_parent, delegation_wakes_parent
