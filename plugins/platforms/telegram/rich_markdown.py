@@ -225,14 +225,13 @@ def escape_literal_hash_prefixes(text: str) -> str:
     return "".join(out) + text[last:]
 
 
-# Rich-message regions whose internal newlines must stay bare (Telegram renders them natively):
-# fenced code blocks OR GFM pipe-table blocks (header row, delimiter row, data rows).
-_RICH_PROTECTED_REGION_RE = re.compile(
-    r'(?:```[^\n]*\n[\s\S]*?```)'                       # fenced code block
-    r'|(?:^[^\n]*\|[^\n]*\n'                            # table header row (has a pipe)
+# GFM pipe tables need bare newlines between their header, delimiter and data rows.
+_RICH_TABLE_RE = re.compile(
+    r'^[^\n]*\|[^\n]*\n'                                # header row (has a pipe)
     r'[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*'  # delimiter
-    r'(?:\n[^\n]*\|[^\n]*)*)',                          # data rows (newline-led, trailing \n left for prose)
+    r'(?:\n[^\n]*\|[^\n]*)*',                           # data rows
     re.MULTILINE)
+_RICH_SOFT_BREAK_RE = re.compile(r'(?<!\n)\n(?!\n)')
 
 
 # CommonMark lets an ordered list interrupt a paragraph only when it starts at 1, so a numbered
@@ -283,16 +282,36 @@ def _rich_separate_ordered_lists(text: str) -> str:
     return "\n".join(out)
 
 
+def _rich_normalize_table_prose(text: str) -> str:
+    out: list[str] = []
+    pos = 0
+    for table in _RICH_TABLE_RE.finditer(text):
+        prose = text[pos:table.start()]
+        if prose.strip():
+            # Telegram needs a paragraph break before the table. Preserve any authored
+            # blank lines, including ones containing spaces or tabs.
+            split = prose.index('\n', len(prose.rstrip(' \t\n')))
+            separator = prose[split:]
+            out.append(_RICH_SOFT_BREAK_RE.sub('  \n', _rich_separate_ordered_lists(prose[:split])))
+            out.append('\n\n' if separator == '\n' else separator)
+        else:
+            out.append(prose)
+        out.append(table.group(0))
+        pos = table.end()
+    out.append(_RICH_SOFT_BREAK_RE.sub('  \n', _rich_separate_ordered_lists(text[pos:])))
+    return ''.join(out)
+
+
 def rich_normalize_linebreaks(text: str) -> str:
-    """Convert lone ``\\n`` (a Markdown soft break) to hard breaks for sendRichMessage; ``\\n\\n``,
-    fenced code and pipe tables are left untouched."""
-    if not text or '\n' not in text:
+    """Insert hard breaks in prose and a blank line before a pipe table that follows prose."""
+    if '\n' not in text:
         return text
     out: list[str] = []
     pos = 0
-    for m in _RICH_PROTECTED_REGION_RE.finditer(text):
-        out.append(re.sub(r'(?<!\n)\n(?!\n)', '  \n', _rich_separate_ordered_lists(text[pos:m.start()])))
-        out.append(m.group(0))  # protected region kept verbatim
-        pos = m.end()
-    out.append(re.sub(r'(?<!\n)\n(?!\n)', '  \n', _rich_separate_ordered_lists(text[pos:])))
+    for start, end, match in _iter_literal_tokens(_RICH_LITERAL_REGION_RE, text):
+        if match is not None and match.group("fence") is not None:
+            out.append(_rich_normalize_table_prose(text[pos:start]))
+            out.append(text[start:end])
+            pos = end
+    out.append(_rich_normalize_table_prose(text[pos:]))
     return ''.join(out)

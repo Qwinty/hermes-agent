@@ -218,6 +218,30 @@ def test_link_targets_telegram_cannot_open_degrade_to_label(adapter, markdown, e
     assert mdv2_error(out) is None
 
 
+@pytest.mark.parametrize(
+    ("markdown", "expected"),
+    [
+        ("[[1]](https://example.com)", r"[\[1\]](https://example.com)"),
+        (
+            "[[source 2]](https://en.wikipedia.org/wiki/Foo_(bar))",
+            r"[\[source 2\]](https://en.wikipedia.org/wiki/Foo_\(bar\))",
+        ),
+    ],
+)
+def test_bracketed_citations_render_as_links(adapter, markdown, expected):
+    out = adapter.format_message(markdown)
+
+    assert out == expected
+    assert mdv2_error(out) is None
+
+
+def test_bracketed_citations_in_code_remain_literal(adapter):
+    citation = "[[1]](https://example.com)"
+    markdown = f"`{citation}`\n```\n{citation}\n```"
+
+    assert adapter.format_message(markdown) == markdown
+
+
 @pytest.mark.parametrize("span", ["``[k](v w)``", "``a ` [k](v w)``", "`[k](v w)`"])
 def test_link_shaped_text_inside_a_code_span_stays_verbatim(span):
     from plugins.platforms.telegram.telegram_markdown import degrade_unrenderable_links
