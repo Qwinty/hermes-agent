@@ -197,16 +197,72 @@ def _filter_capabilities(value: Any) -> dict[str, bool]:
     return {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, bool)}
 
 
+def _configured_model(entry: dict[str, Any], model: Optional[str]) -> dict[str, Any]:
+    models = entry.get("models")
+    model_config = models.get(model) if isinstance(models, dict) and model else None
+    return model_config if isinstance(model_config, dict) else {}
+
+
 def _lift_model_capabilities(entry: dict[str, Any], model: Optional[str], result: dict[str, Any]) -> None:
     """Copy explicit boolean per-model capabilities into the runtime."""
     capabilities = _filter_capabilities(entry.get("capabilities"))
-    models = entry.get("models")
-    model_config = models.get(model) if isinstance(models, dict) and model else None
-    if isinstance(model_config, dict):
-        capabilities.update(_filter_capabilities(model_config))
+    capabilities.update(_filter_capabilities(_configured_model(entry, model)))
     if capabilities:
         result["capabilities"] = capabilities
 
+
+
+def _model_transport(model_config: Any) -> Optional[str]:
+    if not isinstance(model_config, dict):
+        return None
+    return _rp()._parse_api_mode(model_config.get("api_mode") or model_config.get("transport"))
+
+
+def _has_model_transports(entry: dict[str, Any]) -> bool:
+    models = entry.get("models")
+    return isinstance(models, dict) and any(_model_transport(row) for row in models.values())
+
+
+def named_custom_model_api_mode(entry: dict[str, Any], model: Optional[str], base_url: str) -> Optional[str]:
+    """The model wire on a hybrid entry's own endpoint, including its inherited default."""
+    if not base_url or _route_key(base_url) != _route_key(entry.get("base_url")):
+        return None
+    override = _model_transport(_configured_model(entry, model))
+    if override:
+        return override
+    if _has_model_transports(entry):
+        return entry.get("api_mode") or _rp()._detect_api_mode_for_url(base_url) or "chat_completions"
+    return None
+
+
+def configured_custom_model_api_mode(provider: str, model: str, base_url: str) -> Optional[str]:
+    """Re-derive the wire for an already resolved named endpoint without reselecting credentials."""
+    if not provider or not model or not base_url:
+        return None
+    entry = _get_named_custom_provider(provider, resolve_credentials=False)
+    return named_custom_model_api_mode(entry, model, base_url) if entry else None
+
+
+def named_custom_auxiliary_transport(
+    entry: dict[str, Any], provider: str, model: str, base_url: str, *,
+    requested_mode: Optional[str], actual: bool, raw_codex: bool,
+) -> tuple[Optional[str], str, bool]:
+    """Resolve the auxiliary wire, endpoint, and whether to adapt the OpenAI client."""
+    model_mode = named_custom_model_api_mode(entry, model, base_url)
+    api_mode = requested_mode or model_mode or entry.get("api_mode")
+    if actual:
+        from hermes_cli.auth import normalize_actual_base_url
+
+        api_mode, base_url = "chat_completions", normalize_actual_base_url(base_url)
+    if not model_mode:
+        # OpenCode re-derives a saved wire from the model unless this entry owns the selection.
+        from agent.opencode_affinity import opencode_transport
+
+        derived_mode, derived_url = opencode_transport(provider, model, base_url)
+        if derived_mode:
+            api_mode, base_url = derived_mode, derived_url
+    wrap_client = not raw_codex if api_mode == "codex_responses" else not model_mode
+    return api_mode, base_url, wrap_client
 
 
 def _lift_extra_headers(entry: dict[str, Any], result: dict[str, Any]) -> None:
@@ -229,6 +285,8 @@ def _lift_common_custom_fields(entry: dict[str, Any], result: dict[str, Any], *,
     _lift_extra_headers(entry, result)
     if api_mode:
         result["api_mode"] = api_mode
+    if isinstance(models := entry.get("models"), dict):
+        result["models"] = models
 
     _lift_model_capabilities(entry, None, result)
 
@@ -824,9 +882,11 @@ def _resolve_llamacpp_runtime(requested_provider: str, explicit_api_key: Optiona
                                        "another model with /model.")
 
 
-def _custom_runtime(rp, base_url: str, api_key: Any, api_mode: Optional[str], **extra: Any) -> dict[str, Any]:
-    """``custom`` runtime dict with URL-detected api_mode fallback and the no-auth placeholder."""
-    return rp._runtime("custom", api_mode or rp._detect_api_mode_for_url(base_url) or "chat_completions", base_url,
+def _custom_runtime(
+    rp, base_url: str, api_key: Any, api_mode: Optional[str], *, provider_label: str = "custom", **extra: Any,
+) -> dict[str, Any]:
+    """Configured endpoint runtime with URL-detected wire fallback and the no-auth placeholder."""
+    return rp._runtime(provider_label, api_mode or rp._detect_api_mode_for_url(base_url) or "chat_completions", base_url,
                        api_key or "no-key-required", **extra)
 
 
@@ -896,6 +956,26 @@ def _opencode_family_for_custom(requested_provider: str, base_url: str) -> Optio
     return None
 
 
+def _named_custom_target_model(entry: dict[str, Any], target_model: Optional[str]) -> Optional[str]:
+    if target_model:
+        return target_model
+    if _has_model_transports(entry):
+        cfg = _rp()._get_model_config()
+        configured_provider = _normalize_custom_provider_name(_clean(cfg.get("provider")))
+        if configured_provider in custom_provider_aliases(_clean(entry.get("name")), _clean(entry.get("provider_key"))):
+            return _clean(cfg.get("default")) or entry.get("model")
+    return entry.get("model")
+
+
+def _named_custom_profile_provider(entry: dict[str, Any]) -> str:
+    """A URL-less profile supplies behavior for a user's configured endpoint."""
+    from providers import get_provider_profile
+
+    key = _clean(entry.get("provider_key"))
+    profile = get_provider_profile(key) if key else None
+    return profile.name if profile is not None and not profile.base_url else "custom"
+
+
 def _resolve_named_custom_runtime(*, requested_provider: str, explicit_api_key: Optional[str] = None,
                                   explicit_base_url: Optional[str] = None,
                                   target_model: Optional[str] = None, config=None) -> Optional[dict[str, Any]]:
@@ -927,6 +1007,10 @@ def _resolve_named_custom_runtime(*, requested_provider: str, explicit_api_key: 
     base_url = ((explicit_base_url or "").strip() or custom_provider.get("base_url", "")).rstrip("/")
     if not base_url:
         return None
+    model = _named_custom_target_model(custom_provider, target_model)
+    model_mode = named_custom_model_api_mode(custom_provider, model, base_url)
+    api_mode = model_mode or custom_provider.get("api_mode")
+    provider = _named_custom_profile_provider(custom_provider)
     explicit_key = (explicit_api_key or "").strip()
     # The credential pool is the profile's auth store (``hermes auth add``), not config: a frozen
     # config snapshot still owes a pooled ``providers:`` entry its keys, or the turn ships the
@@ -934,13 +1018,13 @@ def _resolve_named_custom_runtime(*, requested_provider: str, explicit_api_key: 
     # key is the operator's credential for this route and wins over the pool (R2-M1). An entry
     # that names its own credential never borrows a same-named built-in's env-seeded pool rows.
     pool_result = None if rp.has_usable_secret(explicit_key) else rp._try_resolve_from_custom_pool(
-        base_url, "custom", custom_provider.get("api_mode"),
+        base_url, provider, api_mode,
         provider_name=custom_provider.get("provider_key") or custom_provider.get("name"),
     )
     if pool_result:
         # The pool doesn't know the custom_providers fields — propagate them here too, and the route's
         # name as the non-pool result carries it: the client binds this entry's headers by it.
-        _apply_custom_provider_extras(custom_provider, target_model, pool_result)
+        _apply_custom_provider_extras(custom_provider, model, pool_result)
         pool_result.setdefault("requested_provider", requested_provider)
         return pool_result
     # An explicit --api-key wins as the one-off recovery escape hatch. ``key_cmd`` credentials are
@@ -949,15 +1033,17 @@ def _resolve_named_custom_runtime(*, requested_provider: str, explicit_api_key: 
     # implicit host-gated env key: on the entry's built-in's host that is another account's key.
     api_key: Any = explicit_key if rp.has_usable_secret(explicit_key) else _named_entry_key(
         rp, custom_provider, base_url, str(custom_provider.get("name", requested_provider) or "custom"))
-    result = _custom_runtime(rp, base_url, api_key, custom_provider.get("api_mode"),
-                             source=f"custom_provider:{custom_provider.get('name', requested_provider)}",
-                             requested_provider=requested_provider)
-    _apply_custom_provider_extras(custom_provider, target_model, result)
+    result = _custom_runtime(
+        rp, base_url, api_key, api_mode, provider_label=provider,
+        source=f"custom_provider:{custom_provider.get('name', requested_provider)}",
+        requested_provider=requested_provider,
+    )
+    _apply_custom_provider_extras(custom_provider, model, result)
     # OpenCode-family custom providers (opencode-go/zen names, or opencode.ai hosts) serve models
     # on different API surfaces — a static api_mode 503s for /v1/responses-only models. Re-derive
     # api_mode from the model and normalize /v1 like the built-in paths.
     family = _opencode_family_for_custom(requested_provider, base_url)
-    if family is not None and not custom_provider.get("api_mode"):
+    if family is not None and not api_mode:
         from hermes_cli.models import normalize_opencode_base_url, opencode_model_api_mode
         effective_model = str(target_model or custom_provider.get("model") or rp._get_model_config().get("default") or "").strip()
         if effective_model:
