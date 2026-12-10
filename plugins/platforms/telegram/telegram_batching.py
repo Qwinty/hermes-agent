@@ -1,10 +1,37 @@
 """Telegram inbound album and photo-burst event merging."""
 
+import copy
 from typing import Any, Optional
 
 from gateway.platforms.event import MessageEvent
 from gateway.platforms.helpers import caption_is_command
 from plugins.platforms.telegram.telegram_media_group import CAPTION_TEXT_ATTR, caption_text, item_notes
+
+# Private event attribute: the physical Telegram messages a buffer merge folded into this event, each a
+# snapshot taken BEFORE the merge mutated the pending event. A forward burst that spans lanes
+# (``telegram_forward``) re-sorts them into message order and attributes each forward on its own.
+INGRESS_PARTS_ATTR = "_telegram_ingress_parts"
+
+
+def ingress_parts(event: MessageEvent) -> list[MessageEvent]:
+    """The physical messages behind ``event``: its recorded parts, else the event itself."""
+    return list(event.__dict__.get(INGRESS_PARTS_ATTR) or [event])
+
+
+def ingress_snapshot(event: MessageEvent) -> MessageEvent:
+    """A copy of one physical message whose lists a later merge cannot mutate."""
+    snap = copy.copy(event)
+    snap.media_urls, snap.media_types = list(event.media_urls), list(event.media_types)
+    snap.media_text_inlined = list(event.media_text_inlined or [])
+    snap.media_filenames = list(event.media_filenames or [])
+    snap.__dict__.pop(INGRESS_PARTS_ATTR, None)
+    return snap
+
+
+def record_ingress_parts(existing: MessageEvent, incoming: MessageEvent) -> None:
+    """Call before ``incoming`` merges into ``existing``: keep both sides' physical messages."""
+    existing.__dict__[INGRESS_PARTS_ATTR] = [
+        ingress_snapshot(part) for event in (existing, incoming) for part in ingress_parts(event)]
 
 
 def pad_inline_flags(event: MessageEvent) -> list[Optional[bool]]:
@@ -70,6 +97,7 @@ def merge_batched_event(pending: dict, key: str, event: MessageEvent, *, merge_c
     if existing is None:
         pending[key] = event
         return key
+    record_ingress_parts(existing, event)
     existing.absorb_reply_expected(event)
     existing.media_text_inlined = pad_inline_flags(existing) + pad_inline_flags(event)
     existing.extend_media(event)
