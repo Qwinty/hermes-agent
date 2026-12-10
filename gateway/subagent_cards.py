@@ -55,7 +55,7 @@ def _status(value: str) -> str:
 def _clips(value: Any, limit: int) -> str:
     try:
         safe = redact_derived_text(value) or ""
-    except Exception:
+    except Exception:  # health: allow BLE001 -- redaction must fail closed even if a secret source raises
         return "[redacted]"
     line = " ".join(safe.replace("\x60", "'").replace("**", "∗∗").split())
     return line if len(line) <= limit else line[:limit - 1].rstrip() + "…"
