@@ -24,6 +24,7 @@ def ingress_snapshot(event: MessageEvent) -> MessageEvent:
     snap.media_urls, snap.media_types = list(event.media_urls), list(event.media_types)
     snap.media_text_inlined = list(event.media_text_inlined or [])
     snap.media_filenames = list(event.media_filenames or [])
+    snap.media_stt_input = None if event.media_stt_input is None else list(event.media_stt_input)
     snap.__dict__.pop(INGRESS_PARTS_ATTR, None)
     return snap
 

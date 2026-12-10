@@ -48,9 +48,6 @@ _POLL_SECONDS = 0.02
 
 # Private event attributes (``event.metadata`` is allowlisted by native admission).
 FORWARD_ORIGIN_ATTR = "_telegram_forward_origin"
-# Per attachment of a merged turn: True = a voice note (auto-STT), False = an audio file (file path),
-# None = not audio. A burst mixes both, which the turn's one ``message_type`` cannot say.
-STT_INPUT_ATTR = "_media_stt_input"
 _OWNED_ATTR = "_telegram_forward_owned"
 _BATCH_ATTR = "_telegram_forward_batch"
 _LANE_ATTR = "_telegram_forward_lane"
@@ -132,6 +129,8 @@ def _message_order(event: MessageEvent) -> int:
 
 def _stt_flags(item: MessageEvent) -> list[Optional[bool]]:
     """Per attachment of one physical message: voice note (True), audio file (False), else None."""
+    if item.media_stt_input is not None:  # already a merged turn: its verdicts stand
+        return list(item.media_stt_input)
     flags: list[Optional[bool]] = []
     for index in range(len(item.media_urls)):
         mime = (item.media_types[index] if index < len(item.media_types) else "").lower()
@@ -173,8 +172,8 @@ def merge_forward_burst(events: list[MessageEvent]) -> MessageEvent:
             result.message_type = item.message_type
     if any(stt):  # a voice note anywhere: the turn is a VOICE turn (STT), audio files flagged per attachment
         result.message_type = MessageType.VOICE
-    if any(flag is not None for flag in stt):
-        result.__dict__[STT_INPUT_ATTR] = stt
+    # Carried through native admission and replay (``gateway.session_envelope``), read by the STT selector.
+    result.media_stt_input = stt if any(flag is not None for flag in stt) else None
     result.text = "\n\n".join(texts)
     result.__dict__.pop(CAPTION_TEXT_ATTR, None)  # the text was rebuilt; no album merge follows
     result.__dict__[ITEM_NOTES_ATTR] = notes
@@ -348,7 +347,7 @@ class ForwardIngress:
             batch.dispatching = True
             count = len(batch.events)
             merged = merge_forward_burst(batch.events)
-            merged.__dict__[_BATCH_ATTR] = batch  # a reset accepted mid-dispatch stops it (``is_current``)
+            merged.__dict__[_BATCH_ATTR] = batch  # revocable: a reset accepted mid-dispatch stops it (``is_current``)
             batch.events = [merged]
             if self.adapter._should_drop_delayed_delivery():
                 for event in batch.events + batch.later:
@@ -374,6 +373,7 @@ class ForwardIngress:
         try:
             while batch.later and not batch.discarded:
                 event = batch.later[0]  # removed only once dispatched: a teardown mid-dispatch still holds it
+                event.__dict__[_BATCH_ATTR] = batch  # leaves the burst's ownership still revocable by a reset
                 await self.adapter.handle_message(event)
                 if batch.later and batch.later[0] is event:
                     batch.later.pop(0)
@@ -382,7 +382,7 @@ class ForwardIngress:
                 self._draining.remove(batch)
 
     def is_current(self, event: MessageEvent) -> bool:
-        """False for a merged turn whose burst a reset boundary discarded while it was dispatching."""
+        """False for a merged turn, or input queued behind it, whose burst a reset discarded in flight."""
         batch = event.__dict__.get(_BATCH_ATTR)
         return batch is None or not batch.discarded
 
@@ -450,7 +450,8 @@ def offer_forward_ingress(adapter: Any, event: MessageEvent) -> bool:
 
 
 def forward_ingress_current(adapter: Any, event: MessageEvent) -> bool:
-    """``handle_message`` seam after the topic-transfer hook: False drops a burst a reset discarded."""
+    """``BasePlatformAdapter._ingress_event_current`` override: False drops a burst (or its queued
+    input) an accepted reset discarded while it waited in ``handle_message``."""
     state = adapter.__dict__.get(_STATE_ATTR)
     return state is None or state.is_current(event)
 

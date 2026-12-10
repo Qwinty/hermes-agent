@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import pytest_asyncio
 from telegram import Bot, Update
 
 from gateway.config import PlatformConfig
@@ -21,7 +22,7 @@ from plugins.platforms.telegram import telegram_forward
 from plugins.platforms.telegram.adapter import TelegramAdapter
 from plugins.platforms.telegram.telegram_batching import record_ingress_parts
 from plugins.platforms.telegram.telegram_forward import (
-    FORWARD_ORIGIN_ATTR, STT_INPUT_ATTR, close_forward_ingress, discard_forward_ingress, extract_forward_origin,
+    FORWARD_ORIGIN_ATTR, close_forward_ingress, discard_forward_ingress, extract_forward_origin,
     forward_ingress, forward_ingress_current, forward_ingress_holds_input, forward_ingress_tasks,
     merge_forward_burst, offer_forward_ingress, reserve_forward_ingress, split_at_cutoff, tracking_forward_ingress)
 from tests.waiting import async_wait_until
@@ -30,24 +31,18 @@ MEDIA_DELAY = 0.15
 BOT = Bot("123:test")
 
 
-async def _no_transfer(_event):
-    return None
-
-
 class _Wired(TelegramAdapter):
-    """The Wave 2 seams; ``seen`` stands in for the base dispatch, ``transfer_hook`` for
-    ``apply_root_dm_topic_transfer`` (the async hook a burst can pause in)."""
-
-    transfer_hook = staticmethod(_no_transfer)
+    """The Wave 2 seams over the real ``TelegramAdapter.handle_message`` → ``BasePlatformAdapter.handle_message``
+    path; ``seen`` records what the base admitted (``_start_session_processing``)."""
 
     async def handle_message(self, event):
         self._accept_update()
         if offer_forward_ingress(self, event):
             return
-        await self.transfer_hook(event)
-        if not forward_ingress_current(self, event):
-            return
-        self.seen.append(event)
+        await super().handle_message(event)
+
+    def _ingress_event_current(self, event):
+        return forward_ingress_current(self, event)
 
     _handle_media_message = tracking_forward_ingress(TelegramAdapter._handle_media_message)
 
@@ -99,6 +94,8 @@ def adapter(monkeypatch):
     monkeypatch.setattr(mod, "claim_pending_text", claim_and_reserve)
     a = _Wired(PlatformConfig(enabled=True, token="123:test"))
     a.seen = []
+    a.set_message_handler(AsyncMock())
+    a._start_session_processing = lambda event, _key, **_kw: a.seen.append(event) or True
     a._is_user_authorized_from_message = lambda _msg: True
     a._should_process_message = lambda *_a, **_kw: True
     a._ensure_forum_commands = AsyncMock()
@@ -184,7 +181,7 @@ async def test_forwarded_voice_burst_is_one_turn_in_message_order(adapter):
     assert len(adapter.seen) == 1
     turn = adapter.seen[0]
     assert turn.message_type == MessageType.VOICE
-    assert turn.media_types == ["audio/ogg"] * 3 and turn.__dict__[STT_INPUT_ATTR] == [True] * 3
+    assert turn.media_types == ["audio/ogg"] * 3 and turn.media_stt_input == [True] * 3
     assert turn.text.index("From: Alice") < turn.text.index("From: Bob") < turn.text.rindex("From: Alice")
     assert not forward_ingress(adapter).reservations
 
@@ -285,30 +282,107 @@ def test_mixed_burst_keeps_voice_on_stt_and_document_first_does_not_hide_it():
     assert stt == ["/2"] and files == []
 
 
-def _wired_stt_input(event, index):  # gateway.run._event_media_is_stt_input + the I1 line
-    flags = getattr(event, STT_INPUT_ATTR, None)
-    if flags and index < len(flags) and flags[index] is not None:
-        return flags[index]
-    from gateway.run import _event_media_is_stt_input
-    return _event_media_is_stt_input(event, index)
+def _classify(event):
+    _image, stt, files, _video = GatewayInboundMixin._classify_inbound_media(event, False)
+    return stt, files
 
 
-def test_mixed_burst_flags_each_audio_attachment_for_the_wired_classifier(monkeypatch):
+@pytest_asyncio.fixture
+async def native(tmp_path, monkeypatch):
+    """A runner with a native admission authority and a Telegram adapter; ``make(paths)`` builds a
+    Telegram event whose attachments are real local files (capture copies their bytes)."""
+    from gateway.config import GatewayConfig, Platform
+    from gateway.run import GatewayRunner
+    from gateway.session_authority import initialize_session_authority
+    from persistence_assembly import close_stores_under
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "7")
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="123:test"))
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="forward-stt")
+
+    def make(names, **kw):
+        paths = []
+        for name in names:
+            path = tmp_path / name
+            path.write_bytes(name.encode())
+            paths.append(str(path))
+        event = adapter._build_message_event(_update(9, text="burst").message, MessageType.TEXT)
+        event.media_urls = paths
+        for key, value in kw.items():
+            setattr(event, key, value)
+        return event
+    try:
+        yield runner, make
+    finally:
+        close_stores_under(authority.persistence.scope.profile_dir)
+
+
+async def _round_trip(runner, event):
+    import json
+    from gateway.session_envelope import prepare_native, restore_native
+    payload = json.loads(json.dumps(await prepare_native(runner, event)))
+    return payload["native_text_v1"]["event"], restore_native(payload, runner)
+
+
+@pytest.mark.asyncio
+async def test_mixed_burst_stt_intent_survives_native_admission_and_replay(native):
+    # R2: an audio upload + a forwarded voice note, through the real envelope and the real STT selector.
+    runner, make = native
+    upload, voice = make(["song.mp3"]), make(["note.ogg"])
+    upload.message_type, upload.media_types = MessageType.AUDIO, ["audio/mpeg"]
+    voice.message_type, voice.media_types, voice.message_id = MessageType.VOICE, ["audio/ogg"], "10"
+    turn = merge_forward_burst([upload, voice])
+    assert turn.media_stt_input == [False, True] and turn.message_type == MessageType.VOICE
+    stored, restored = await _round_trip(runner, turn)
+    assert stored["media_stt_input"] == [False, True]
+    assert restored.media_stt_input == [False, True]
+    stt, files = _classify(restored)
+    assert stt == [restored.media_urls[1]] and files == [restored.media_urls[0]]
+
+
+@pytest.mark.asyncio
+async def test_all_false_vector_and_legacy_rows_keep_their_meaning(native):
+    runner, make = native
+    files_only = make(["a.mp3", "b.mp3"], message_type=MessageType.VOICE, media_types=["audio/mpeg"] * 2,
+                      media_stt_input=[False, False])
+    stored, restored = await _round_trip(runner, files_only)
+    assert stored["media_stt_input"] == [False, False] and restored.media_stt_input == [False, False]
+    assert _classify(restored) == ([], restored.media_urls)
+    legacy = make(["v.ogg"], message_type=MessageType.VOICE, media_types=["audio/ogg"])
+    stored, restored = await _round_trip(runner, legacy)
+    assert "media_stt_input" not in stored and restored.media_stt_input is None  # key absent: legacy row
+    assert _classify(restored) == (restored.media_urls, [])
+    upload = make(["u.mp3"], message_type=MessageType.AUDIO, media_types=["audio/mpeg"])
+    assert _classify(upload) == ([], upload.media_urls)  # a standalone audio upload stays a file
+
+
+@pytest.mark.asyncio
+async def test_dropping_a_remote_url_keeps_stt_flags_on_their_attachments(native):
+    runner, make = native
+    event = make(["kept.ogg"], message_type=MessageType.VOICE, media_types=["audio/mpeg", "audio/ogg"],
+                 media_stt_input=[False, True])
+    event.media_urls = ["https://example.com/gone.mp3", *event.media_urls]
+    stored, restored = await _round_trip(runner, event)
+    assert stored["media_types"] == ["audio/ogg"] and stored["media_stt_input"] == [True]
+    assert _classify(restored) == (restored.media_urls, [])
+
+
+@pytest.mark.asyncio
+async def test_a_misaligned_stt_vector_is_refused(native):
+    from gateway.session_envelope import prepare_native
+    from persistence.core.errors import AuthorityRefusal
+    runner, make = native
+    event = make(["x.ogg"], message_type=MessageType.VOICE, media_types=["audio/ogg"], media_stt_input=[True, False])
+    with pytest.raises(AuthorityRefusal):
+        await prepare_native(runner, event)
+
+
+def test_extend_media_keeps_stt_flags_aligned():
     turn = merge_forward_burst([_media_event(1, MessageType.AUDIO, "audio/mpeg"),
-                                _media_event(2, MessageType.VOICE, "audio/ogg"),
-                                _media_event(3, MessageType.PHOTO, "image/jpeg")])
-    assert turn.__dict__[STT_INPUT_ATTR] == [False, True, None]
-    import gateway.run
-    monkeypatch.setattr(gateway.run, "_event_media_is_stt_input", _wired_stt_input)
-    # gateway.run_inbound._classify_inbound_media with the I1 change: audio that is not STT input is a file.
-    stt, files = [], []
-    for i, path in enumerate(turn.media_urls):
-        if gateway.run._event_media_is_audio(turn, i):
-            if turn.message_type in {MessageType.AUDIO, MessageType.DOCUMENT} or not gateway.run._event_media_is_stt_input(turn, i):
-                files.append(path)
-            else:
-                stt.append(path)
-    assert stt == ["/2"] and files == ["/1"]
+                                _media_event(2, MessageType.VOICE, "audio/ogg")])
+    turn.extend_media(_media_event(3, MessageType.PHOTO, "image/jpeg"))  # a later base burst merge
+    assert turn.media_stt_input == [False, True, None]
 
 
 @pytest.mark.asyncio
@@ -356,7 +430,7 @@ async def test_guest_and_internal_routing_bypass_an_open_burst(adapter):
     guest.guest_mode_invocation = True
     guest.session_key_override = "guest:query:1"
     routed = adapter._build_message_event(_update(3, text="internal").message, MessageType.TEXT)
-    routed.metadata = {"gateway_session_key": "agent:main:telegram:dm:7"}
+    routed.metadata = {"gateway_session_key": adapter._event_session_key(routed)}
     for event in (guest, routed):
         await adapter.handle_message(event)
     assert adapter.seen == [guest, routed]  # straight through, untouched, not behind the burst
@@ -372,31 +446,96 @@ async def test_gateway_controls_are_never_absorbed_into_a_burst(adapter, text):
     await _open_burst(adapter)
     control = adapter._build_message_event(_update(2, text=text).message, MessageType.TEXT)
     await adapter.handle_message(control)
-    assert adapter.seen == [control] and control.text == text
+    assert adapter.seen == [control] and control.get_command() == "restart"
     await _settle(adapter, 2)
-    assert text not in adapter.seen[1].text
+    assert "restart" not in adapter.seen[1].text
+
+
+def _barrier(adapter, monkeypatch, where, ids):
+    """Suspend the listed message ids inside the real ``BasePlatformAdapter.handle_message``: in its async
+    topic recovery (``asyncio.to_thread``) or in ``burst_gate``, the two awaits before admission."""
+    import threading
+    import gateway.session_ingress_burst as burst
+    loop = asyncio.get_running_loop()
+    state = SimpleNamespace(entered=asyncio.Event(), events=[], thread_release=threading.Event(),
+                            loop_release=asyncio.Event())
+    state.release = lambda: (state.thread_release.set(), state.loop_release.set())
+    if where == "recovery":
+        adapter._topic_recovery_fn = object()  # base recovers DM topics off-loop only when a recovery hook exists
+
+        def recovery(event):
+            if threading.current_thread() is not threading.main_thread() and event.message_id in ids:
+                state.events.append(event)
+                loop.call_soon_threadsafe(state.entered.set)
+                state.thread_release.wait(5)
+        adapter._apply_topic_recovery = recovery
+    else:
+        original = burst.burst_gate
+
+        async def gate(owner, event, session_key):
+            if event.message_id in ids:
+                state.events.append(event)
+                state.entered.set()
+                await state.loop_release.wait()
+            return await original(owner, event, session_key)
+        monkeypatch.setattr(burst, "burst_gate", gate)
+    return state
+
+
+async def _suspend(adapter, monkeypatch, where, item):
+    """Open a burst and suspend its sealed turn (``item="sealed"``) or the input queued behind it
+    (``"late"``, already popped from the burst) inside the base seam. Returns (batch, barrier, busy)."""
+    barrier = _barrier(adapter, monkeypatch, where, {"1"} if item == "sealed" else {"2"})
+    busy = []
+
+    async def while_active(event, _key):
+        busy.append(event)
+    adapter._handle_message_while_active = while_active
+    batch = await _open_burst(adapter)
+    if item == "late":
+        late = adapter._build_message_event(_update(2, text="later").message, MessageType.TEXT)
+        late._received_at = time.time() + 5  # after the window: queued behind the burst
+        await adapter.handle_message(late)
+    await asyncio.wait_for(barrier.entered.wait(), 3)
+    return batch, barrier, busy
 
 
 @pytest.mark.asyncio
-async def test_reset_accepted_while_a_burst_dispatches_stops_it(adapter):
-    # R1 #4b: a burst paused in the async topic-transfer hook must not dispatch after an accepted /stop.
-    entered, release = asyncio.Event(), asyncio.Event()
+@pytest.mark.parametrize("where", ["recovery", "burst_gate"])
+@pytest.mark.parametrize("item", ["sealed", "late"])
+async def test_accepted_reset_revokes_a_suspended_burst_item(adapter, monkeypatch, where, item):
+    # R2 #4b: an accepted /stop while the item waits in the base seam admits nothing.
+    batch, barrier, busy = await _suspend(adapter, monkeypatch, where, item)
+    held = barrier.events[-1]
+    adapter._discard_text_debounce(batch.session_key)  # what base runs once it accepts /stop, /new, /reset
+    barrier.release()
+    await async_wait_until(lambda: batch.task.done(), timeout=3)
+    assert held not in adapter.seen and held._gateway_accepted is False
+    assert not busy and not adapter._pending_messages
+    assert [e.message_id for e in adapter.seen] == ([] if item == "sealed" else ["1"])
 
-    async def paused(event):
-        if "Author" in (event.text or ""):
-            entered.set()
-            await release.wait()
-    adapter.transfer_hook = paused
-    batch = await _open_burst(adapter)
-    await asyncio.wait_for(entered.wait(), 3)
-    assert batch.dispatching
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["recovery", "burst_gate"])
+@pytest.mark.parametrize("item", ["sealed", "late"])
+async def test_refused_reset_leaves_the_suspended_item_valid(adapter, monkeypatch, where, item):
+    batch, barrier, _busy = await _suspend(adapter, monkeypatch, where, item)  # refused: base never discards
+    held = barrier.events[-1]
+    barrier.release()
+    await async_wait_until(lambda: batch.task.done(), timeout=3)
+    assert adapter.seen[-1] is held and held._gateway_accepted is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["recovery", "burst_gate"])
+async def test_input_after_an_accepted_reset_is_delivered_while_cleanup_runs(adapter, monkeypatch, where):
+    batch, barrier, _busy = await _suspend(adapter, monkeypatch, where, "sealed")
     adapter._discard_text_debounce(batch.session_key)
-    release.set()
-    await async_wait_until(lambda: batch.task.done(), timeout=2)
-    assert not adapter.seen
-    await _text(adapter, 5, "after reset")  # input sent after the accepted reset still arrives
-    await async_wait_until(lambda: adapter.seen, timeout=2)
-    assert adapter.seen[0].text == "after reset"
+    await _text(adapter, 5, "after reset")  # sent while the revoked burst still waits in the seam
+    await async_wait_until(lambda: adapter.seen, timeout=3)
+    barrier.release()
+    await async_wait_until(lambda: batch.task.done(), timeout=3)
+    assert [e.text for e in adapter.seen] == ["after reset"]
 
 
 @pytest.mark.asyncio

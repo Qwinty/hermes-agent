@@ -73,6 +73,12 @@ class ProcessingOutcome(Enum):
     CANCELLED = "cancelled"
 
 
+def media_stt_verdict(event: Any, index: int) -> Optional[bool]:
+    """``event.media_stt_input[index]``: True = voice note for auto-STT, False = audio file, None = undecided."""
+    flags = getattr(event, "media_stt_input", None)
+    return flags[index] if flags is not None and index < len(flags) else None
+
+
 @dataclass
 class MessageEvent:
     """Incoming message from a platform — the normalized shape all adapters produce."""
@@ -147,6 +153,10 @@ class MessageEvent:
     # unknown). For adapters whose ``media_urls`` are random cache names (relay); the name is
     # display data only, never a path. Appended for positional compat.
     media_filenames: list[str] = field(default_factory=list)
+    # Per attachment, parallel to ``media_urls``: True = a voice note for auto-STT, False = an audio
+    # file kept on the file path, None = decided by MIME and ``message_type``. ``None`` (no list) for
+    # every event but a merged turn mixing both (Telegram forward bursts). Appended for positional compat.
+    media_stt_input: Optional[list[Optional[bool]]] = None
 
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)
@@ -309,6 +319,10 @@ class MessageEvent:
             def pad(msg: "MessageEvent") -> list[str]:
                 return (list(msg.media_filenames) + [""] * len(msg.media_urls))[: len(msg.media_urls)]
             self.media_filenames = pad(self) + pad(other)
+        if self.media_stt_input is not None or other.media_stt_input is not None:
+            def pad_stt(msg: "MessageEvent") -> list[Optional[bool]]:
+                return (list(msg.media_stt_input or []) + [None] * len(msg.media_urls))[: len(msg.media_urls)]
+            self.media_stt_input = pad_stt(self) + pad_stt(other)
         self.media_urls.extend(other.media_urls)
         self.media_types.extend(other.media_types)
 

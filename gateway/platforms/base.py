@@ -3853,8 +3853,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         task so new messages (and interrupts) can arrive while an agent runs."""
         event._gateway_accepted = False
         if not self._message_handler:
-            # No handler = every inbound silently discarded on an adapter that still polls and sends;
-            # say so once per adapter (#102260).
+            # No handler = every inbound silently discarded on an adapter that still polls and sends; say so once (#102260).
             if not getattr(self, "_no_message_handler_logged", False):
                 self._no_message_handler_logged = True
                 logger.error("[%s] Dropping inbound message: no gateway message handler is installed on this "
@@ -3868,8 +3867,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         if self._drop_unresolved(event):
             return
         expected_session_key = str((event.metadata or {}).get("gateway_session_key") or "").strip()
-        # Explicitly routed events already name their destination; recovering a
-        # different topic would redirect them and yield before the session claim.
+        # Explicitly routed events name their destination; recovering another topic would redirect them and yield.
         if (not expected_session_key and getattr(self, "_topic_recovery_fn", None) is not None
                 and event.source.platform == Platform.TELEGRAM and event.source.chat_type == "dm"):
             await asyncio.to_thread(self._apply_topic_recovery, event)
@@ -3880,6 +3878,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             return
         from gateway.session_ingress_burst import burst_gate
         behind_burst = await burst_gate(self, event, session_key)  # a serial reader's command waits too
+        if getattr(self, "_ingress_event_current", None) and not self._ingress_event_current(event):
+            return  # adapter hook, synchronous, after the last await: input an accepted reset revoked is never admitted
         # On-entry self-heal: clear a guard whose owner task already exited.
         if session_key in self._active_sessions:
             self._heal_stale_session_lock(session_key)
