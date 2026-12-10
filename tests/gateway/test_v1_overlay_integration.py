@@ -32,9 +32,8 @@ from gateway.run_telegram_guest import guest_turn_toolsets
 from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionSource, build_session_key
 from gateway.session_envelope import _snapshot_native, restore_native
-from gateway.subagent_cards import SubagentCardTracker, bind_subagent_cards, reconcile_delegation_cards
+from gateway.subagent_cards import SubagentCardTracker, reconcile_delegation_cards
 from gateway.turn_context import TurnContext
-from gateway.write_approval_interactions import staged_writes_for_turn
 from plugins.platforms.telegram.adapter import TelegramAdapter
 from plugins.platforms.telegram.telegram_forward import forward_ingress
 from tests.gateway.test_telegram_guest_overlay import raw_summon
@@ -235,6 +234,24 @@ async def _profile_scope(_source):
     yield
 
 
+class _MemoryWritingAgent:
+    """The agent a turn runs: its one tool call is a ``memory`` add."""
+
+    def __init__(self, store, content):
+        self.store, self.content, self.result = store, content, None
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        self.result = json.loads(memory_tool("add", "memory", self.content, store=self.store))
+        return {"final_response": "noted"}
+
+
+def _memory_turn(turn, store, content):
+    """One agent run through the shipped ``TurnRunner`` conversation path, returning the tool's result."""
+    agent = _MemoryWritingAgent(store, content)
+    turn._run_conversation_with_approval(agent, [], None, None, None)
+    return agent.result
+
+
 @pytest.mark.asyncio
 async def test_write_card_reaches_its_topic_resolves_by_button_and_approve_session_binds_the_scope(monkeypatch):
     monkeypatch.setattr(wa, "write_approval_enabled", lambda _: True)
@@ -255,8 +272,7 @@ async def test_write_card_reaches_its_topic_resolves_by_button_and_approve_sessi
     turn = TurnRunner(gw, ctx)
 
     store = MemoryStore()
-    with staged_writes_for_turn(turn):
-        first = json.loads(memory_tool("add", "memory", "Prefers tea", store=store))
+    first = _memory_turn(turn, store, "Prefers tea")
     assert first["staged"] and not api.sent("sendMessage")
     await tg.pop_post_delivery_callback("routed-session", generation=2)()
     card = api.sent("sendMessage")[-1]
@@ -275,14 +291,12 @@ async def test_write_card_reaches_its_topic_resolves_by_button_and_approve_sessi
     refreshed = api.sent("editMessageText")[-1]
     assert "reply_markup" not in refreshed and api.sent("answerCallbackQuery")
 
-    with staged_writes_for_turn(turn):
-        second = json.loads(memory_tool("add", "memory", "Uses vim", store=store))
+    second = _memory_turn(turn, store, "Uses vim")
     command = MessageEvent(text=f"/memory approve-session {second['pending_id']}",
                            message_type=MessageType.COMMAND, source=source)
     reply = await gw._handle_memory_command(command)
     assert wa.get_pending(wa.MEMORY, second["pending_id"]) is None, reply
-    with staged_writes_for_turn(turn):
-        third = json.loads(memory_tool("add", "memory", "Likes rust", store=store))
+    third = _memory_turn(turn, store, "Likes rust")
     assert not third.get("staged")  # the session grant covers this chat, topic and session
 
 
@@ -308,11 +322,12 @@ async def test_a_turn_binds_live_cards_and_a_detached_child_keeps_its_card_after
     api = _Api()
     tg = await _telegram(api)
     source = tg.build_source(chat_id="-100777", chat_type="group", user_id="7", thread_id="42")
-    ctx = _turn_context(source, tool_progress_enabled=True, progress_grouping="accumulate",
-                        _progress_metadata={"thread_id": "42"}, _progress_reply_to=None,
-                        _loop_for_step=asyncio.get_running_loop())
-    turn = TurnRunner(object.__new__(GatewayRunner), ctx)
-    bind_subagent_cards(turn, tg)  # what _run_agent_bind_turn_wiring does for this turn
+    gw = object.__new__(GatewayRunner)
+    gw.hooks = SimpleNamespace(loaded_hooks=False)
+    gw._delivery_adapter_for = lambda _source: tg
+    ctx = _turn_context(source, tool_progress_enabled=True, progress_grouping="accumulate")
+    turn = TurnRunner(gw, ctx)
+    gw._run_agent_bind_turn_wiring(ctx, turn, source, None, False)
     turn._subagent_cards._interval = 0.05
 
     resolved = _ResolvedChild("gpt-child", {"effort": "high"}, {"label": "deep"})

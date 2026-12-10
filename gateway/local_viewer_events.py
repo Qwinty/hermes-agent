@@ -129,8 +129,8 @@ def _publish_subagent(turn, event_type, payload) -> None:
 def publish_progress(turn, event_type, name, preview, kwargs) -> None:
     """``subagent.*``, ``reasoning.available`` and the MoA facade events from the agent's progress callback; a classic CLI renders MoA references whatever its reasoning display (main's ``_on_tool_progress``), while other viewers get them only with reasoning shown."""
     if isinstance(event_type, str) and event_type.startswith("subagent."):
-        if event_type == "subagent.text":
-            return
+        if event_type == "subagent.text" or event_type.startswith("subagent.card_"):
+            return  # card_* is Telegram card bookkeeping, not a viewer event
         from tui_gateway.tool_progress import _subagent_payload
         _publish_subagent(turn, event_type, _subagent_payload(
             event_type, name, preview, kwargs, show_reasoning=show_reasoning(turn)))
